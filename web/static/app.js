@@ -99,6 +99,7 @@ function render() {
   document.getElementById("global-down").textContent = fmtSpeed(state.stats.downloadSpeed || 0);
   document.getElementById("global-up").textContent = fmtSpeed(state.stats.uploadSpeed || 0);
   document.getElementById("global-trackers").textContent = `${state.stats.trackerCount || 0} 个`;
+  document.getElementById("global-dht").textContent = `${state.stats.dhtNodes || 0} 个`;
 
   document.getElementById("count-all").textContent = state.tasks.length;
   document.getElementById("count-active").textContent = state.tasks.filter(
@@ -347,6 +348,32 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
     errEl.textContent = err.message;
     errEl.classList.remove("hidden");
   }
+});
+
+async function loadDebugLog() {
+  const pre = document.getElementById("debug-output");
+  pre.textContent = "正在采集 Tracker / DHT / Peer 状态...";
+  try {
+    const res = await fetch("/api/debug");
+    pre.textContent = await res.text();
+  } catch (e) {
+    pre.textContent = `获取诊断日志失败: ${e.message}`;
+  }
+}
+
+document.getElementById("btn-debug").addEventListener("click", () => {
+  document.getElementById("modal-debug").classList.remove("hidden");
+  loadDebugLog();
+});
+
+document.getElementById("btn-refresh-debug").addEventListener("click", loadDebugLog);
+
+document.getElementById("btn-copy-debug").addEventListener("click", () => {
+  const txt = document.getElementById("debug-output").textContent;
+  navigator.clipboard?.writeText(txt).catch(() => {});
+  const btn = document.getElementById("btn-copy-debug");
+  btn.textContent = "已复制";
+  setTimeout(() => (btn.textContent = "复制日志"), 1500);
 });
 
 document.getElementById("btn-submit-task").addEventListener("click", async () => {

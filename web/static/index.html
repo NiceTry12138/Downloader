@@ -52,11 +52,18 @@
           <span class="stat-label">Tracker 池</span>
           <span class="stat-val" id="global-trackers">0</span>
         </div>
+        <div class="stat-row">
+          <span class="stat-label">DHT 节点</span>
+          <span class="stat-val" id="global-dht">0</span>
+        </div>
         <button id="btn-open-dir" class="btn-ghost full-width" title="打开默认下载目录">
           📂 打开下载目录
         </button>
         <button id="btn-settings" class="btn-ghost full-width" title="配置 HTTP/SOCKS 代理">
           ⚙️ 代理设置
+        </button>
+        <button id="btn-debug" class="btn-ghost full-width" title="查看 Tracker / DHT / Peer 诊断日志">
+          🩺 诊断日志
         </button>
       </div>
     </aside>
@@ -144,6 +151,24 @@
       <div class="modal-footer">
         <button class="btn-ghost" data-close="modal-settings">取消</button>
         <button id="btn-save-settings" class="btn-primary">保存设置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Diagnostics Modal -->
+  <div id="modal-debug" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card player-card">
+      <div class="modal-header">
+        <h2>下载引擎诊断日志（Tracker / DHT / Peer）</h2>
+        <button class="icon-btn" data-close="modal-debug">✕</button>
+      </div>
+      <div class="modal-body">
+        <pre id="debug-output" class="debug-pre">加载中...</pre>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-refresh-debug" class="btn-ghost">刷新</button>
+        <button id="btn-copy-debug" class="btn-primary">复制日志</button>
       </div>
     </div>
   </div>

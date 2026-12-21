@@ -86,7 +86,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate {
 
         let stdoutPipe = Pipe()
         proc.standardOutput = stdoutPipe
-        proc.standardError = Pipe()
+
+        let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".downloader")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("engine.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        if let logHandle = try? FileHandle(forWritingTo: logURL) {
+            logHandle.seekToEndOfFile()
+            proc.standardError = logHandle
+        } else {
+            proc.standardError = Pipe()
+        }
 
         var loaded = false
         let bufferQueue = DispatchQueue(label: "downloader.stdout")

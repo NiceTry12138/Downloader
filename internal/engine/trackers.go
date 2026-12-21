@@ -30,7 +30,9 @@ var DefaultPublicTrackers = []string{
 }
 
 var trackerListSources = []string{
+	"https://cf.trackerslist.com/all.txt",
 	"https://cf.trackerslist.com/best.txt",
+	"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all.txt",
 	"https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt",
 }
 
@@ -102,8 +104,8 @@ func (p *TrackerPool) RefreshAsync(ctx context.Context) {
 						fetched = append(fetched, def)
 					}
 				}
-				if len(fetched) > 40 {
-					fetched = fetched[:40]
+				if len(fetched) > 80 {
+					fetched = fetched[:80]
 				}
 				p.mu.Lock()
 				p.trackers = fetched

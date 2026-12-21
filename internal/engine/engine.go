@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -60,6 +61,7 @@ type GlobalStats struct {
 	ActiveCount   int    `json:"activeCount"`
 	TotalCount    int    `json:"totalCount"`
 	TrackerCount  int    `json:"trackerCount"`
+	DHTNodes      int    `json:"dhtNodes"`
 	DownloadDir   string `json:"downloadDir"`
 	ProxyURL      string `json:"proxyUrl"`
 }
@@ -91,6 +93,9 @@ type btTaskEntry struct {
 
 	lastReadBytes  int64
 	lastWriteBytes int64
+	downWindow     [3]int64
+	upWindow       [3]int64
+	winIdx         int
 	downSpeed      int64
 	upSpeed        int64
 	selectedFiles  map[int]bool
@@ -146,6 +151,13 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 	cfg.ListenPort = 0
 	cfg.NoDHT = false
 	cfg.Seed = true
+	cfg.AcceptPeerConnections = true
+	cfg.NoDefaultPortForwarding = false
+	cfg.EstablishedConnsPerTorrent = 120
+	cfg.HalfOpenConnsPerTorrent = 60
+	cfg.TotalHalfOpenConns = 250
+	cfg.TorrentPeersHighWater = 600
+	cfg.TorrentPeersLowWater = 100
 	cfg.HTTPProxy = e.proxyFunc
 	cfg.HTTPUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Downloader/1.0"
 
@@ -283,18 +295,27 @@ func (e *Engine) sampleSpeeds() {
 		st := entry.torrent.Stats()
 		curRead := st.BytesReadData.Int64()
 		curWrite := st.BytesWrittenData.Int64()
+		var dRead, dWrite int64
 		if entry.lastReadBytes > 0 && curRead >= entry.lastReadBytes {
-			entry.downSpeed = curRead - entry.lastReadBytes
-		} else {
-			entry.downSpeed = 0
+			dRead = curRead - entry.lastReadBytes
 		}
 		if entry.lastWriteBytes > 0 && curWrite >= entry.lastWriteBytes {
-			entry.upSpeed = curWrite - entry.lastWriteBytes
-		} else {
-			entry.upSpeed = 0
+			dWrite = curWrite - entry.lastWriteBytes
 		}
 		entry.lastReadBytes = curRead
 		entry.lastWriteBytes = curWrite
+
+		entry.downWindow[entry.winIdx] = dRead
+		entry.upWindow[entry.winIdx] = dWrite
+		entry.winIdx = (entry.winIdx + 1) % len(entry.downWindow)
+
+		var sumDown, sumUp int64
+		for i := range entry.downWindow {
+			sumDown += entry.downWindow[i]
+			sumUp += entry.upWindow[i]
+		}
+		entry.downSpeed = sumDown / int64(len(entry.downWindow))
+		entry.upSpeed = sumUp / int64(len(entry.upWindow))
 	}
 
 	for id, ht := range e.httpTasks {
@@ -663,6 +684,23 @@ func (e *Engine) GlobalStats() GlobalStats {
 	gs.TrackerCount = len(e.trackerPool.List())
 	gs.DownloadDir = e.DownloadDir()
 	gs.ProxyURL = e.GetSettings().ProxyURL
+	if e.client != nil {
+		for _, srv := range e.client.DhtServers() {
+			if raw, err := json.Marshal(srv.Stats()); err == nil {
+				var ds struct {
+					GoodNodes int `json:"GoodNodes"`
+					Nodes     int `json:"Nodes"`
+				}
+				if json.Unmarshal(raw, &ds) == nil {
+					if ds.GoodNodes > 0 {
+						gs.DHTNodes += ds.GoodNodes
+					} else {
+						gs.DHTNodes += ds.Nodes
+					}
+				}
+			}
+		}
+	}
 	for _, t := range tasks {
 		gs.DownloadSpeed += t.DownloadSpeed
 		gs.UploadSpeed += t.UploadSpeed
@@ -671,6 +709,37 @@ func (e *Engine) GlobalStats() GlobalStats {
 		}
 	}
 	return gs
+}
+
+func (e *Engine) GetDebugStatus() string {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "=== Downloader Engine Diagnostics (%s) ===\n", time.Now().Format(time.RFC3339))
+	if addrs, err := net.LookupHost("tracker.opentrackr.org"); err == nil && len(addrs) > 0 {
+		fmt.Fprintf(&buf, "DNS tracker.opentrackr.org -> %v\n", addrs)
+		for _, a := range addrs {
+			if strings.HasPrefix(a, "198.18.") {
+				fmt.Fprintf(&buf, "[WARN] 检测到 Clash/Mihomo Fake-IP (198.18.x.x)！若下载极慢或 0 速度，建议在 Clash 关闭 TUN 或为 downloader-core 放行 DIRECT 且排除 fake-ip-filter。\n")
+				break
+			}
+		}
+	}
+	fmt.Fprintf(&buf, "Configured Proxy: %q\n", e.GetSettings().ProxyURL)
+	fmt.Fprintf(&buf, "Tracker Pool Size: %d\n\n", len(e.trackerPool.List()))
+
+	if e.client != nil {
+		fmt.Fprintf(&buf, "=== BitTorrent Client Status (Trackers / DHT / Peers) ===\n")
+		e.client.WriteStatus(&buf)
+	}
+
+	logPath := filepath.Join(e.stateDir, "engine.log")
+	if data, err := os.ReadFile(logPath); err == nil && len(data) > 0 {
+		lines := strings.Split(string(data), "\n")
+		if len(lines) > 80 {
+			lines = lines[len(lines)-80:]
+		}
+		fmt.Fprintf(&buf, "\n=== Recent engine.log (last %d lines) ===\n%s\n", len(lines), strings.Join(lines, "\n"))
+	}
+	return buf.String()
 }
 
 func (e *Engine) ServeStream(w http.ResponseWriter, r *http.Request, taskID string, fileIdx int) error {
