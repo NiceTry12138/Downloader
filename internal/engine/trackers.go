@@ -67,7 +67,7 @@ func (p *TrackerPool) List() []string {
 }
 
 // RefreshAsync fetches fresh public trackers in the background without blocking startup.
-func (p *TrackerPool) RefreshAsync(ctx context.Context) {
+func (p *TrackerPool) RefreshAsync(ctx context.Context, onUpdated func(tiers [][]string)) {
 	go func() {
 		client := &http.Client{Timeout: 6 * time.Second}
 		for _, src := range trackerListSources {
@@ -111,6 +111,9 @@ func (p *TrackerPool) RefreshAsync(ctx context.Context) {
 				p.trackers = fetched
 				p.updated = time.Now()
 				p.mu.Unlock()
+				if onUpdated != nil {
+					onUpdated(p.Tiers())
+				}
 				return
 			}
 		}

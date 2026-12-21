@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -158,6 +159,10 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 	cfg.TotalHalfOpenConns = 250
 	cfg.TorrentPeersHighWater = 600
 	cfg.TorrentPeersLowWater = 100
+	cfg.HeaderObfuscationPolicy = torrent.HeaderObfuscationPolicy{
+		Preferred:        true,
+		RequirePreferred: false,
+	}
 	cfg.HTTPProxy = e.proxyFunc
 	cfg.HTTPUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Downloader/1.0"
 
@@ -168,11 +173,70 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 	}
 	e.client = client
 
-	e.trackerPool.RefreshAsync(ctx)
+	e.logEvent("ENGINE_START listenPort=%d proxy=%q downloadDir=%q", client.LocalPort(), e.proxyURL, e.downloadDir)
+	if addrs, dnsErr := net.LookupHost("tracker.opentrackr.org"); dnsErr == nil {
+		e.logEvent("DNS_CHECK tracker.opentrackr.org -> %v", addrs)
+	}
+
+	e.trackerPool.RefreshAsync(ctx, func(tiers [][]string) {
+		e.mu.RLock()
+		for _, entry := range e.btTasks {
+			if entry.torrent != nil {
+				entry.torrent.AddTrackers(tiers)
+				entry.trackerCount = len(tiers)
+			}
+		}
+		e.mu.RUnlock()
+		e.logEvent("TRACKER_POOL_REFRESHED count=%d", len(tiers))
+	})
 	e.restoreTasks()
 	go e.speedSamplerLoop()
+	go e.diagnosticLogLoop()
 
 	return e, nil
+}
+
+func (e *Engine) logEvent(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	log.Printf("[Downloader] %s", msg)
+	logPath := filepath.Join(e.stateDir, "engine.log")
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format("2006-01-02 15:04:05"), msg)
+	_ = f.Close()
+}
+
+func (e *Engine) diagnosticLogLoop() {
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-ticker.C:
+			gs := e.GlobalStats()
+			tasks := e.ListTasks()
+			if len(tasks) == 0 {
+				continue
+			}
+			for _, t := range tasks {
+				if t.Status == "downloading" || t.Status == "resolving" {
+					e.logEvent("TASK id=%s status=%s progress=%.2f%% comp=%d/%d down=%dB/s up=%dB/s activePeers=%d totalPeers=%d seeders=%d dhtNodes=%d trackers=%d",
+						t.ID[:minInt(12, len(t.ID))], t.Status, t.Progress, t.CompletedBytes, t.TotalBytes,
+						t.DownloadSpeed, t.UploadSpeed, t.ActivePeers, t.TotalPeers, t.ConnectedSeeders, gs.DHTNodes, t.TrackerCount)
+				}
+			}
+		}
+	}
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }
 
 func (e *Engine) proxyFunc(req *http.Request) (*url.URL, error) {
