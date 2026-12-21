@@ -1,0 +1,72 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"github.com/NiceTry12138/Downloader/internal/api"
+	"github.com/NiceTry12138/Downloader/internal/engine"
+)
+
+func main() {
+	homeDir, _ := os.UserHomeDir()
+	defaultDownloadDir := filepath.Join(homeDir, "Downloads", "Downloader")
+	defaultStateDir := filepath.Join(homeDir, ".downloader")
+
+	addrFlag := flag.String("addr", "127.0.0.1:0", "HTTP listen address (use :0 for random free port)")
+	dirFlag := flag.String("dir", defaultDownloadDir, "Directory to save downloaded files")
+	stateFlag := flag.String("state", defaultStateDir, "Directory for metadata cache and task state")
+	flag.Parse()
+
+	eng, err := engine.NewEngine(*dirFlag, *stateFlag)
+	if err != nil {
+		log.Fatalf("engine init failed: %v", err)
+	}
+	defer eng.Close()
+
+	srv := api.NewServer(eng)
+
+	ln, err := net.Listen("tcp", *addrFlag)
+	if err != nil {
+		log.Fatalf("listen %s failed: %v", *addrFlag, err)
+	}
+	baseURL := fmt.Sprintf("http://%s", ln.Addr().String())
+	srv.SetBaseURL(baseURL)
+
+	httpServer := &http.Server{
+		Handler:           srv,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Signal readiness to native macOS/Windows/Mobile wrapper
+	fmt.Printf("READY_URL=%s\n", baseURL)
+	_ = os.Stdout.Sync()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if serveErr := httpServer.Serve(ln); serveErr != nil && serveErr != http.ErrServerClosed {
+			errCh <- serveErr
+		}
+	}()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+	select {
+	case <-sigCh:
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(ctx)
+	case serveErr := <-errCh:
+		log.Fatalf("http server error: %v", serveErr)
+	}
+}

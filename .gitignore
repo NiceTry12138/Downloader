@@ -1,0 +1,7 @@
+build/
+dist/
+*.zip
+*.dmg
+*.app/
+.DS_Store
+.downloader-data/

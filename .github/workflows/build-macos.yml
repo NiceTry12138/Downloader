@@ -1,0 +1,76 @@
+name: Build and Release macOS Downloader
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Tidy Go modules
+        run: go mod tidy
+
+      - name: Vet and Test
+        run: |
+          go vet ./...
+          go test -v ./...
+
+      - name: Build Go core engine (darwin/arm64)
+        run: |
+          mkdir -p build
+          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/downloader-core ./cmd/downloader
+
+      - name: Build native macOS AppKit + WKWebView shell
+        run: |
+          swiftc -O -target arm64-apple-macos13.0 \
+            -framework Cocoa -framework WebKit \
+            platforms/macos/App.swift \
+            -o build/Downloader
+
+      - name: Assemble and ad-hoc sign Downloader.app
+        run: |
+          APP_DIR="build/Downloader.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+          cp platforms/macos/Info.plist "$APP_DIR/Contents/Info.plist"
+          cp build/Downloader "$APP_DIR/Contents/MacOS/Downloader"
+          cp build/downloader-core "$APP_DIR/Contents/MacOS/downloader-core"
+          chmod +x "$APP_DIR/Contents/MacOS/Downloader" "$APP_DIR/Contents/MacOS/downloader-core"
+          codesign --force --deep --sign - "$APP_DIR"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" build/Downloader-macOS-arm64.zip
+          shasum -a 256 build/Downloader-macOS-arm64.zip build/downloader-core > build/SHA256SUMS.txt
+          ls -lh build/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="v0.1.${GITHUB_RUN_NUMBER}-${SHORT_SHA}"
+          gh release create "$TAG" \
+            build/Downloader-macOS-arm64.zip \
+            build/downloader-core \
+            build/SHA256SUMS.txt \
+            --title "Downloader ${TAG} (macOS arm64)" \
+            --notes "Automated macOS arm64 build for commit ${GITHUB_SHA}.
+
+          ### Included Assets
+          - \`Downloader-macOS-arm64.zip\`: Native macOS \`Downloader.app\` (AppKit + WKWebView + embedded Go BT/Magnet/VOD core)
+          - \`downloader-core\`: Standalone Go engine binary (headless / browser mode)
+          - \`SHA256SUMS.txt\`: Checksums
+
+          ### First-Run Tip on macOS
+          If macOS reports the ad-hoc signed app is from an unidentified developer, run:
+          \`xattr -dr com.apple.quarantine Downloader.app\`"

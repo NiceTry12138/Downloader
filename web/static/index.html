@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Downloader</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">⚡</div>
+        <div>
+          <div class="brand-name">Downloader</div>
+          <div class="brand-sub">BT · Magnet · 边下边播</div>
+        </div>
+      </div>
+
+      <button id="btn-new-task" class="btn-primary full-width">+ 新建下载</button>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-filter="all">
+          <span>全部任务</span>
+          <span class="nav-count" id="count-all">0</span>
+        </button>
+        <button class="nav-item" data-filter="active">
+          <span>下载中</span>
+          <span class="nav-count" id="count-active">0</span>
+        </button>
+        <button class="nav-item" data-filter="completed">
+          <span>已完成</span>
+          <span class="nav-count" id="count-completed">0</span>
+        </button>
+        <button class="nav-item" data-filter="paused">
+          <span>已暂停</span>
+          <span class="nav-count" id="count-paused">0</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="stat-row">
+          <span class="stat-label">↓ 总下载</span>
+          <span class="stat-val down" id="global-down">0 B/s</span>
+        </div>
+        <div class="stat-row">
+          <span class="stat-label">↑ 总上传</span>
+          <span class="stat-val up" id="global-up">0 B/s</span>
+        </div>
+        <div class="stat-row">
+          <span class="stat-label">Tracker 池</span>
+          <span class="stat-val" id="global-trackers">0</span>
+        </div>
+        <button id="btn-open-dir" class="btn-ghost full-width" title="打开默认下载目录">
+          📂 打开下载目录
+        </button>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main">
+      <header class="topbar">
+        <h1 id="view-title">全部任务</h1>
+        <div class="topbar-actions">
+          <input id="search-input" type="search" placeholder="搜索任务名称..." />
+        </div>
+      </header>
+
+      <section id="task-list" class="task-list">
+        <div class="empty-state">
+          <div class="empty-icon">🧲</div>
+          <div class="empty-title">暂无下载任务</div>
+          <div class="empty-desc">点击左上角「新建下载」添加磁力链接、.torrent 种子或 HTTP 链接，支持视频边下边播。</div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- New Task Modal -->
+  <div id="modal-new" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>新建下载任务</h2>
+        <button class="icon-btn" data-close="modal-new">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">磁力链接 / HTTP(S) 链接</label>
+        <textarea id="input-uri" rows="3" placeholder="magnet:?xt=urn:btih:... 或 https://..."></textarea>
+
+        <label class="field-label">或选择本地 .torrent 种子文件</label>
+        <input id="input-torrent-file" type="file" accept=".torrent" />
+
+        <label class="field-label">可选：WebSeed 加速镜像源（每行一个 HTTP/HTTPS URL）</label>
+        <textarea id="input-webseeds" rows="2" placeholder="https://mirror.example.com/path/（可留空）"></textarea>
+
+        <div id="new-task-error" class="error-banner hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-ghost" data-close="modal-new">取消</button>
+        <button id="btn-submit-task" class="btn-primary">开始下载</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Inject WebSeed Modal -->
+  <div id="modal-webseed" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>注入 WebSeed 加速源</h2>
+        <button class="icon-btn" data-close="modal-webseed">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="webseed-task-id" />
+        <label class="field-label">HTTP/HTTPS 镜像源（每行一个，遵循 BEP-19）</label>
+        <textarea id="webseed-urls" rows="4" placeholder="https://cdn.example.com/file.mp4"></textarea>
+        <div id="webseed-error" class="error-banner hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-ghost" data-close="modal-webseed">取消</button>
+        <button id="btn-submit-webseed" class="btn-primary">注入加速</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Built-in Stream Player Modal (边下边播) -->
+  <div id="modal-player" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card player-card">
+      <div class="modal-header">
+        <div class="player-title-wrap">
+          <span class="badge badge-stream">边下边播</span>
+          <h2 id="player-title">视频播放</h2>
+        </div>
+        <button class="icon-btn" data-close="modal-player">✕</button>
+      </div>
+      <div class="player-stage">
+        <video id="vod-video" controls autoplay playsinline></video>
+      </div>
+      <div class="player-toolbar">
+        <div class="player-meta" id="player-meta">正在缓冲首帧与索引区...</div>
+        <div class="player-actions">
+          <button id="btn-copy-stream" class="btn-ghost small">复制流地址</button>
+          <button id="btn-play-iina" class="btn-ghost small">IINA 播放</button>
+          <button id="btn-play-vlc" class="btn-ghost small">VLC 播放</button>
+          <button id="btn-play-qt" class="btn-ghost small">QuickTime</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

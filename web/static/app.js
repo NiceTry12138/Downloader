@@ -1,0 +1,424 @@
+const state = {
+  tasks: [],
+  stats: {},
+  filter: "all",
+  search: "",
+  expanded: new Set(),
+  currentStream: null, // { taskId, fileIdx, url, name }
+};
+
+function fmtBytes(n) {
+  if (!n || n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let idx = 0;
+  let v = n;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx++;
+  }
+  return `${v.toFixed(v >= 100 || idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+function fmtSpeed(n) {
+  return `${fmtBytes(n)}/s`;
+}
+
+function fmtETA(sec) {
+  if (!sec || sec <= 0 || !isFinite(sec)) return "--";
+  if (sec < 60) return `${sec}秒`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  if (m < 60) return `${m}分${s}秒`;
+  const h = Math.floor(m / 60);
+  return `${h}时${m % 60}分`;
+}
+
+function escapeHTML(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function statusLabel(st) {
+  switch (st) {
+    case "resolving": return { text: "解析元数据中", cls: "badge-warn" };
+    case "downloading": return { text: "下载中", cls: "badge-kind" };
+    case "completed": return { text: "已完成", cls: "badge-ok" };
+    case "paused": return { text: "已暂停", cls: "" };
+    case "error": return { text: "出错", cls: "badge-err" };
+    default: return { text: st || "未知", cls: "" };
+  }
+}
+
+function metaLabel(src) {
+  switch (src) {
+    case "local-cache": return "本地缓存秒开";
+    case "public-cache": return "云端缓存秒开";
+    case "dht-peer": return "DHT/Peer 解析";
+    case "torrent-file": return "种子文件";
+    case "http-direct": return "多线程直连";
+    default: return src || "";
+  }
+}
+
+async function apiFetch(path, opts = {}) {
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+async function poll() {
+  try {
+    const data = await apiFetch("/api/tasks");
+    state.tasks = data.tasks || [];
+    state.stats = data.stats || {};
+    render();
+    updatePlayerMeta();
+  } catch (e) {
+    // ignore transient poll errors
+  }
+}
+
+function getFilteredTasks() {
+  return state.tasks.filter((t) => {
+    if (state.filter === "active" && t.status !== "downloading" && t.status !== "resolving") return false;
+    if (state.filter === "completed" && t.status !== "completed") return false;
+    if (state.filter === "paused" && t.status !== "paused") return false;
+    if (state.search && !t.name.toLowerCase().includes(state.search.toLowerCase())) return false;
+    return true;
+  });
+}
+
+function render() {
+  // Update sidebar stats
+  document.getElementById("global-down").textContent = fmtSpeed(state.stats.downloadSpeed || 0);
+  document.getElementById("global-up").textContent = fmtSpeed(state.stats.uploadSpeed || 0);
+  document.getElementById("global-trackers").textContent = `${state.stats.trackerCount || 0} 个`;
+
+  document.getElementById("count-all").textContent = state.tasks.length;
+  document.getElementById("count-active").textContent = state.tasks.filter(
+    (t) => t.status === "downloading" || t.status === "resolving"
+  ).length;
+  document.getElementById("count-completed").textContent = state.tasks.filter(
+    (t) => t.status === "completed"
+  ).length;
+  document.getElementById("count-paused").textContent = state.tasks.filter(
+    (t) => t.status === "paused"
+  ).length;
+
+  const list = getFilteredTasks();
+  const container = document.getElementById("task-list");
+
+  if (list.length === 0) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-icon">🧲</div>
+        <div class="empty-title">暂无匹配任务</div>
+        <div class="empty-desc">点击左上角「新建下载」添加磁力链接、.torrent 种子或 HTTP 链接，支持视频边下边播。</div>
+      </div>`;
+    return;
+  }
+
+  container.innerHTML = list.map((t) => renderTaskCard(t)).join("");
+}
+
+function renderTaskCard(t) {
+  const st = statusLabel(t.status);
+  const pct = Math.min(100, Math.max(0, t.progress || 0));
+  const files = t.files || [];
+  const playableFile = files.find((f) => f.playable);
+  const isExpanded = state.expanded.has(t.id);
+
+  let filesHTML = "";
+  if (isExpanded && files.length > 0) {
+    filesHTML = `
+      <div class="file-panel">
+        ${files
+          .map(
+            (f) => `
+          <div class="file-row">
+            <div class="file-left">
+              ${
+                t.kind !== "http"
+                  ? `<input type="checkbox" ${f.selected ? "checked" : ""} onchange="toggleFile('${t.id}', ${f.index}, this.checked)" />`
+                  : ""
+              }
+              <span class="file-path" title="${escapeHTML(f.path)}">${escapeHTML(f.path)}</span>
+            </div>
+            <div class="file-right">
+              <span>${fmtBytes(f.completedBytes)} / ${fmtBytes(f.length)} (${(f.progress || 0).toFixed(1)}%)</span>
+              ${
+                f.playable
+                  ? `<button class="btn-stream small" onclick="openPlayer('${t.id}', ${f.index}, '${escapeHTML(f.path).replace(/'/g, "\\'")}')">▶ 边下边播</button>`
+                  : ""
+              }
+            </div>
+          </div>`
+          )
+          .join("")}
+      </div>`;
+  }
+
+  return `
+    <div class="task-card">
+      <div class="task-head">
+        <div class="task-title-block">
+          <div class="task-name">${escapeHTML(t.name)}</div>
+          <div class="task-badges">
+            <span class="badge badge-kind">${escapeHTML((t.kind || "").toUpperCase())}</span>
+            <span class="badge ${st.cls}">${st.text}</span>
+            ${t.metadataSource ? `<span class="badge">${metaLabel(t.metadataSource)}</span>` : ""}
+            ${(t.webSeeds || []).length > 0 ? `<span class="badge badge-ok">WebSeed ×${t.webSeeds.length}</span>` : ""}
+          </div>
+        </div>
+        <div class="task-actions">
+          ${
+            playableFile
+              ? `<button class="btn-stream" onclick="openPlayer('${t.id}', ${playableFile.index}, '${escapeHTML(playableFile.path).replace(/'/g, "\\'")}')">▶ 边下边播</button>`
+              : ""
+          }
+          ${
+            t.status === "paused"
+              ? `<button class="btn-ghost" onclick="resumeTask('${t.id}')">继续</button>`
+              : t.status !== "completed"
+              ? `<button class="btn-ghost" onclick="pauseTask('${t.id}')">暂停</button>`
+              : ""
+          }
+          ${
+            t.kind !== "http"
+              ? `<button class="btn-ghost" onclick="openWebSeedModal('${t.id}')">加速源</button>`
+              : ""
+          }
+          ${
+            files.length > 0
+              ? `<button class="btn-ghost" onclick="toggleExpand('${t.id}')">${isExpanded ? "收起文件" : `文件 (${files.length})`}</button>`
+              : ""
+          }
+          <button class="btn-ghost" onclick="openFolder('${escapeHTML(t.savePath).replace(/'/g, "\\'")}')">📂</button>
+          <button class="btn-ghost btn-danger" onclick="removeTask('${t.id}')">删除</button>
+        </div>
+      </div>
+
+      <div class="progress-wrap">
+        <div class="progress-bar">
+          <div class="progress-fill ${t.status === "completed" ? "done" : ""}" style="width:${pct.toFixed(2)}%"></div>
+        </div>
+        <div class="progress-pct">${pct.toFixed(1)}%</div>
+      </div>
+
+      <div class="task-metrics">
+        <span>大小 <strong>${fmtBytes(t.completedBytes)} / ${fmtBytes(t.totalBytes)}</strong></span>
+        <span>下载 <strong>${fmtSpeed(t.downloadSpeed)}</strong></span>
+        ${t.kind !== "http" ? `<span>上传 <strong>${fmtSpeed(t.uploadSpeed)}</strong></span>` : ""}
+        <span>剩余 <strong>${fmtETA(t.etaSeconds)}</strong></span>
+        ${
+          t.kind !== "http"
+            ? `<span>节点 <strong>${t.activePeers || 0}</strong> (做种 ${t.connectedSeeders || 0})</span>
+               <span>Tracker <strong>${t.trackerCount || 0}</strong></span>`
+            : `<span>连接 <strong>${t.activePeers || 0}</strong></span>`
+        }
+        ${t.error ? `<span style="color:var(--red)">错误：${escapeHTML(t.error)}</span>` : ""}
+      </div>
+
+      ${filesHTML}
+    </div>`;
+}
+
+window.toggleExpand = function (id) {
+  if (state.expanded.has(id)) state.expanded.delete(id);
+  else state.expanded.add(id);
+  render();
+};
+
+window.pauseTask = async function (id) {
+  await apiFetch(`/api/tasks/${id}/pause`, { method: "POST" });
+  poll();
+};
+
+window.resumeTask = async function (id) {
+  await apiFetch(`/api/tasks/${id}/resume`, { method: "POST" });
+  poll();
+};
+
+window.removeTask = async function (id) {
+  const deleteFiles = confirm("是否同时删除已下载的本地文件？\n点「确定」删除文件，点「取消」仅移除任务记录。");
+  await apiFetch(`/api/tasks/${id}?deleteFiles=${deleteFiles}`, { method: "DELETE" });
+  poll();
+};
+
+window.toggleFile = async function (taskId, index, selected) {
+  await apiFetch(`/api/tasks/${taskId}/file`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ index, selected }),
+  });
+  poll();
+};
+
+window.openFolder = async function (path) {
+  await apiFetch("/api/open-folder", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: path || "" }),
+  });
+};
+
+window.openWebSeedModal = function (taskId) {
+  document.getElementById("webseed-task-id").value = taskId;
+  document.getElementById("webseed-urls").value = "";
+  document.getElementById("webseed-error").classList.add("hidden");
+  document.getElementById("modal-webseed").classList.remove("hidden");
+};
+
+window.openPlayer = function (taskId, fileIdx, fileName) {
+  const streamUrl = `${window.location.origin}/stream/${taskId}/${fileIdx}`;
+  state.currentStream = { taskId, fileIdx, url: streamUrl, name: fileName };
+
+  document.getElementById("player-title").textContent = fileName;
+  const video = document.getElementById("vod-video");
+  video.src = streamUrl;
+  video.load();
+  video.play().catch(() => {});
+
+  document.getElementById("modal-player").classList.remove("hidden");
+  updatePlayerMeta();
+};
+
+function updatePlayerMeta() {
+  if (!state.currentStream) return;
+  const t = state.tasks.find((x) => x.id === state.currentStream.taskId);
+  if (!t) return;
+  const f = (t.files || []).find((x) => x.index === state.currentStream.fileIdx);
+  const pct = f ? (f.progress || 0).toFixed(1) : (t.progress || 0).toFixed(1);
+  document.getElementById("player-meta").textContent =
+    `缓冲进度 ${pct}% · ↓ ${fmtSpeed(t.downloadSpeed)} · 节点 ${t.activePeers || 0}（若 MKV 无声或黑屏，可点右侧用 IINA / VLC 播放）`;
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.add("hidden");
+  if (id === "modal-player") {
+    const video = document.getElementById("vod-video");
+    video.pause();
+    video.removeAttribute("src");
+    video.load();
+    state.currentStream = null;
+  }
+}
+
+// Event Listeners
+document.getElementById("btn-new-task").addEventListener("click", () => {
+  document.getElementById("input-uri").value = "";
+  document.getElementById("input-torrent-file").value = "";
+  document.getElementById("input-webseeds").value = "";
+  document.getElementById("new-task-error").classList.add("hidden");
+  document.getElementById("modal-new").classList.remove("hidden");
+  document.getElementById("input-uri").focus();
+});
+
+document.getElementById("btn-open-dir").addEventListener("click", () => openFolder(""));
+
+document.getElementById("btn-submit-task").addEventListener("click", async () => {
+  const uri = document.getElementById("input-uri").value.trim();
+  const fileInput = document.getElementById("input-torrent-file");
+  const webSeedsRaw = document.getElementById("input-webseeds").value.trim();
+  const webSeeds = webSeedsRaw ? webSeedsRaw.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
+  const errEl = document.getElementById("new-task-error");
+  errEl.classList.add("hidden");
+
+  try {
+    if (fileInput.files && fileInput.files.length > 0) {
+      const fd = new FormData();
+      fd.append("file", fileInput.files[0]);
+      if (webSeeds.length > 0) fd.append("webSeeds", webSeeds.join("\n"));
+      await apiFetch("/api/tasks/torrent", { method: "POST", body: fd });
+    } else if (uri) {
+      await apiFetch("/api/tasks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ uri, webSeeds }),
+      });
+    } else {
+      throw new Error("请输入磁力/HTTP 链接，或选择一个 .torrent 种子文件");
+    }
+    closeModal("modal-new");
+    poll();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+});
+
+document.getElementById("btn-submit-webseed").addEventListener("click", async () => {
+  const taskId = document.getElementById("webseed-task-id").value;
+  const urls = document.getElementById("webseed-urls").value
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const errEl = document.getElementById("webseed-error");
+  errEl.classList.add("hidden");
+  try {
+    await apiFetch(`/api/tasks/${taskId}/webseeds`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ urls }),
+    });
+    closeModal("modal-webseed");
+    poll();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+});
+
+document.getElementById("btn-copy-stream").addEventListener("click", () => {
+  if (!state.currentStream) return;
+  navigator.clipboard?.writeText(state.currentStream.url).catch(() => {});
+  const btn = document.getElementById("btn-copy-stream");
+  btn.textContent = "已复制";
+  setTimeout(() => (btn.textContent = "复制流地址"), 1500);
+});
+
+async function launchExternal(player) {
+  if (!state.currentStream) return;
+  try {
+    await apiFetch("/api/open-player", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ streamUrl: state.currentStream.url, player }),
+    });
+  } catch (e) {
+    alert(`启动播放器失败：${e.message}\n可点击「复制流地址」后手动打开。`);
+  }
+}
+
+document.getElementById("btn-play-iina").addEventListener("click", () => launchExternal("iina"));
+document.getElementById("btn-play-vlc").addEventListener("click", () => launchExternal("vlc"));
+document.getElementById("btn-play-qt").addEventListener("click", () => launchExternal("quicktime"));
+
+document.querySelectorAll("[data-close]").forEach((btn) => {
+  btn.addEventListener("click", () => closeModal(btn.getAttribute("data-close")));
+});
+
+document.querySelectorAll(".nav-item").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
+    btn.classList.add("active");
+    state.filter = btn.getAttribute("data-filter");
+    document.getElementById("view-title").textContent = btn.querySelector("span").textContent;
+    render();
+  });
+});
+
+document.getElementById("search-input").addEventListener("input", (e) => {
+  state.search = e.target.value;
+  render();
+});
+
+// Initial poll + 1s live refresh
+poll();
+setInterval(poll, 1000);
