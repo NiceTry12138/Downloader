@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -60,6 +61,12 @@ type GlobalStats struct {
 	TotalCount    int    `json:"totalCount"`
 	TrackerCount  int    `json:"trackerCount"`
 	DownloadDir   string `json:"downloadDir"`
+	ProxyURL      string `json:"proxyUrl"`
+}
+
+type Settings struct {
+	ProxyURL    string `json:"proxyUrl"`
+	DownloadDir string `json:"downloadDir"`
 }
 
 type persistedTask struct {
@@ -96,6 +103,7 @@ type Engine struct {
 	trackerPool *TrackerPool
 	downloadDir string
 	stateDir    string
+	proxyURL    string
 
 	btTasks   map[string]*btTaskEntry
 	httpTasks map[string]*HTTPTask
@@ -113,26 +121,8 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 		return nil, fmt.Errorf("create state dir: %w", err)
 	}
 
-	metaCache, err := NewMetadataCache(stateDir)
-	if err != nil {
-		return nil, fmt.Errorf("init metadata cache: %w", err)
-	}
-
-	cfg := torrent.NewDefaultClientConfig()
-	cfg.DataDir = downloadDir
-	cfg.ListenPort = 0
-	cfg.NoDHT = false
-	cfg.Seed = true
-
-	client, err := torrent.NewClient(cfg)
-	if err != nil {
-		return nil, fmt.Errorf("init torrent client: %w", err)
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	e := &Engine{
-		client:      client,
-		metaCache:   metaCache,
 		trackerPool: NewTrackerPool(),
 		downloadDir: downloadDir,
 		stateDir:    stateDir,
@@ -142,12 +132,112 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 		ctx:         ctx,
 		cancel:      cancel,
 	}
+	e.loadSettings()
+
+	metaCache, err := NewMetadataCache(stateDir)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("init metadata cache: %w", err)
+	}
+	e.metaCache = metaCache
+
+	cfg := torrent.NewDefaultClientConfig()
+	cfg.DataDir = e.downloadDir
+	cfg.ListenPort = 0
+	cfg.NoDHT = false
+	cfg.Seed = true
+	cfg.HTTPProxy = e.proxyFunc
+	cfg.HTTPUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Downloader/1.0"
+
+	client, err := torrent.NewClient(cfg)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("init torrent client: %w", err)
+	}
+	e.client = client
 
 	e.trackerPool.RefreshAsync(ctx)
 	e.restoreTasks()
 	go e.speedSamplerLoop()
 
 	return e, nil
+}
+
+func (e *Engine) proxyFunc(req *http.Request) (*url.URL, error) {
+	e.mu.RLock()
+	p := strings.TrimSpace(e.proxyURL)
+	e.mu.RUnlock()
+	if p != "" {
+		if !strings.Contains(p, "://") {
+			p = "http://" + p
+		}
+		return url.Parse(p)
+	}
+	return http.ProxyFromEnvironment(req)
+}
+
+func (e *Engine) GetSettings() Settings {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return Settings{
+		ProxyURL:    e.proxyURL,
+		DownloadDir: e.downloadDir,
+	}
+}
+
+func (e *Engine) UpdateSettings(s Settings) error {
+	p := strings.TrimSpace(s.ProxyURL)
+	if p != "" {
+		check := p
+		if !strings.Contains(check, "://") {
+			check = "http://" + check
+		}
+		if _, err := url.Parse(check); err != nil {
+			return fmt.Errorf("invalid proxy URL: %w", err)
+		}
+		p = check
+	}
+	e.mu.Lock()
+	e.proxyURL = p
+	if p != "" {
+		_ = os.Setenv("HTTP_PROXY", p)
+		_ = os.Setenv("HTTPS_PROXY", p)
+	} else {
+		_ = os.Unsetenv("HTTP_PROXY")
+		_ = os.Unsetenv("HTTPS_PROXY")
+	}
+	e.mu.Unlock()
+	e.saveSettings()
+	return nil
+}
+
+func (e *Engine) settingsFile() string {
+	return filepath.Join(e.stateDir, "settings.json")
+}
+
+func (e *Engine) loadSettings() {
+	data, err := os.ReadFile(e.settingsFile())
+	if err != nil {
+		return
+	}
+	var s Settings
+	if err := json.Unmarshal(data, &s); err != nil {
+		return
+	}
+	if strings.TrimSpace(s.ProxyURL) != "" {
+		e.proxyURL = strings.TrimSpace(s.ProxyURL)
+		_ = os.Setenv("HTTP_PROXY", e.proxyURL)
+		_ = os.Setenv("HTTPS_PROXY", e.proxyURL)
+	}
+}
+
+func (e *Engine) saveSettings() {
+	s := e.GetSettings()
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(e.settingsFile(), data, 0o644)
 }
 
 func (e *Engine) Close() {
@@ -572,6 +662,7 @@ func (e *Engine) GlobalStats() GlobalStats {
 	gs.TotalCount = len(tasks)
 	gs.TrackerCount = len(e.trackerPool.List())
 	gs.DownloadDir = e.DownloadDir()
+	gs.ProxyURL = e.GetSettings().ProxyURL
 	for _, t := range tasks {
 		gs.DownloadSpeed += t.DownloadSpeed
 		gs.UploadSpeed += t.UploadSpeed

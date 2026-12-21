@@ -55,6 +55,9 @@
         <button id="btn-open-dir" class="btn-ghost full-width" title="打开默认下载目录">
           📂 打开下载目录
         </button>
+        <button id="btn-settings" class="btn-ghost full-width" title="配置 HTTP/SOCKS 代理">
+          ⚙️ 代理设置
+        </button>
       </div>
     </aside>
 
@@ -121,6 +124,26 @@
       <div class="modal-footer">
         <button class="btn-ghost" data-close="modal-webseed">取消</button>
         <button id="btn-submit-webseed" class="btn-primary">注入加速</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="modal-settings" class="modal hidden">
+    <div class="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>网络代理设置</h2>
+        <button class="icon-btn" data-close="modal-settings">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-label">HTTP / SOCKS5 代理地址（留空则直连或跟随环境变量）</label>
+        <textarea id="input-proxy-url" rows="1" placeholder="http://127.0.0.1:7890"></textarea>
+        <div id="settings-error" class="error-banner hidden"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-ghost" data-close="modal-settings">取消</button>
+        <button id="btn-save-settings" class="btn-primary">保存设置</button>
       </div>
     </div>
   </div>

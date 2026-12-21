@@ -322,6 +322,33 @@ document.getElementById("btn-new-task").addEventListener("click", () => {
 
 document.getElementById("btn-open-dir").addEventListener("click", () => openFolder(""));
 
+document.getElementById("btn-settings").addEventListener("click", async () => {
+  document.getElementById("settings-error").classList.add("hidden");
+  try {
+    const s = await apiFetch("/api/settings");
+    document.getElementById("input-proxy-url").value = s.proxyUrl || "";
+  } catch (e) {}
+  document.getElementById("modal-settings").classList.remove("hidden");
+});
+
+document.getElementById("btn-save-settings").addEventListener("click", async () => {
+  const proxyUrl = document.getElementById("input-proxy-url").value.trim();
+  const errEl = document.getElementById("settings-error");
+  errEl.classList.add("hidden");
+  try {
+    await apiFetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ proxyUrl }),
+    });
+    closeModal("modal-settings");
+    poll();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove("hidden");
+  }
+});
+
 document.getElementById("btn-submit-task").addEventListener("click", async () => {
   const uri = document.getElementById("input-uri").value.trim();
   const fileInput = document.getElementById("input-torrent-file");
