@@ -47,6 +47,10 @@ jobs:
           unzip -q -o build/base.zip "Downloader.app/Contents/MacOS/Downloader" -d build/base_extract
           cp build/base_extract/Downloader.app/Contents/MacOS/Downloader "$APP_DIR/Contents/MacOS/Downloader"
           chmod +x "$APP_DIR/Contents/MacOS/Downloader"
+          # Ad-hoc sign the full macOS .app bundle on Linux using rcodesign (apple-codesign)
+          curl -fLsS -o build/rcodesign.tar.gz https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz
+          tar -xzf build/rcodesign.tar.gz -C build
+          build/apple-codesign-0.29.0-x86_64-unknown-linux-musl/rcodesign sign "$APP_DIR"
           (cd build && zip -qr Downloader-macOS-arm64.zip Downloader.app)
           sha256sum build/Downloader-macOS-arm64.zip build/downloader-core > build/SHA256SUMS.txt
           ls -lh build/
