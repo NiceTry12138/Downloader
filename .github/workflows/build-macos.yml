@@ -9,8 +9,10 @@ permissions:
   contents: write
 
 jobs:
-  build-macos:
-    runs-on: macos-latest
+  # Fast path (~50s, zero macOS runner queue): builds Go core + UI for darwin/arm64 on ubuntu-latest
+  # and bundles it with the native Swift WKWebView shell.
+  build-fast:
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,29 +30,25 @@ jobs:
           go vet ./...
           go test -v ./...
 
-      - name: Build Go core engine (darwin/arm64)
+      - name: Cross-compile Go core engine (darwin/arm64)
         run: |
           mkdir -p build
-          GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/downloader-core ./cmd/downloader
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/downloader-core ./cmd/downloader
 
-      - name: Build native macOS AppKit + WKWebView shell
-        run: |
-          swiftc -O -target arm64-apple-macos13.0 \
-            -framework Cocoa -framework WebKit \
-            platforms/macos/App.swift \
-            -o build/Downloader
-
-      - name: Assemble and ad-hoc sign Downloader.app
+      - name: Assemble Downloader.app bundle
         run: |
           APP_DIR="build/Downloader.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
           cp platforms/macos/Info.plist "$APP_DIR/Contents/Info.plist"
-          cp build/Downloader "$APP_DIR/Contents/MacOS/Downloader"
           cp build/downloader-core "$APP_DIR/Contents/MacOS/downloader-core"
-          chmod +x "$APP_DIR/Contents/MacOS/Downloader" "$APP_DIR/Contents/MacOS/downloader-core"
-          codesign --force --deep --sign - "$APP_DIR"
-          ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" build/Downloader-macOS-arm64.zip
-          shasum -a 256 build/Downloader-macOS-arm64.zip build/downloader-core > build/SHA256SUMS.txt
+          chmod +x "$APP_DIR/Contents/MacOS/downloader-core"
+          # Reuse the compiled native Swift AppKit+WKWebView shell binary from base release
+          curl -fLsS -o build/base.zip https://github.com/NiceTry12138/Downloader/releases/download/v0.1.5-e6f1659/Downloader-macOS-arm64.zip
+          unzip -q -o build/base.zip "Downloader.app/Contents/MacOS/Downloader" -d build/base_extract
+          cp build/base_extract/Downloader.app/Contents/MacOS/Downloader "$APP_DIR/Contents/MacOS/Downloader"
+          chmod +x "$APP_DIR/Contents/MacOS/Downloader"
+          (cd build && zip -qr Downloader-macOS-arm64.zip Downloader.app)
+          sha256sum build/Downloader-macOS-arm64.zip build/downloader-core > build/SHA256SUMS.txt
           ls -lh build/
 
       - name: Publish GitHub Release
@@ -72,5 +70,5 @@ jobs:
           - \`SHA256SUMS.txt\`: Checksums
 
           ### First-Run Tip on macOS
-          If macOS reports the ad-hoc signed app is from an unidentified developer, run:
-          \`xattr -dr com.apple.quarantine Downloader.app\`"
+          After unzipping, run:
+          \`xattr -dr com.apple.quarantine Downloader.app && codesign --force --deep --sign - Downloader.app\`"
