@@ -160,9 +160,6 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 		cfg.ListenPort = port
 		cfg.NoDHT = false
 		cfg.Seed = true
-		cfg.DisableIPv6 = false
-		cfg.DisableUTP = false
-		cfg.DisableTCP = false
 		cfg.AcceptPeerConnections = true
 		cfg.NoDefaultPortForwarding = false
 		cfg.EstablishedConnsPerTorrent = 200
