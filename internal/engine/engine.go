@@ -63,6 +63,8 @@ type GlobalStats struct {
 	TotalCount    int    `json:"totalCount"`
 	TrackerCount  int    `json:"trackerCount"`
 	DHTNodes      int    `json:"dhtNodes"`
+	ListenPort    int    `json:"listenPort"`
+	HasIPv6       bool   `json:"hasIPv6"`
 	DownloadDir   string `json:"downloadDir"`
 	ProxyURL      string `json:"proxyUrl"`
 }
@@ -70,6 +72,7 @@ type GlobalStats struct {
 type Settings struct {
 	ProxyURL    string `json:"proxyUrl"`
 	DownloadDir string `json:"downloadDir"`
+	ListenPort  int    `json:"listenPort"`
 }
 
 type persistedTask struct {
@@ -110,6 +113,8 @@ type Engine struct {
 	downloadDir string
 	stateDir    string
 	proxyURL    string
+	listenPort  int
+	hasIPv6     bool
 
 	btTasks   map[string]*btTaskEntry
 	httpTasks map[string]*HTTPTask
@@ -132,6 +137,8 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 		trackerPool: NewTrackerPool(),
 		downloadDir: downloadDir,
 		stateDir:    stateDir,
+		listenPort:  51413,
+		hasIPv6:     HasGlobalIPv6(),
 		btTasks:     make(map[string]*btTaskEntry),
 		httpTasks:   make(map[string]*HTTPTask),
 		httpPrev:    make(map[string]int64),
@@ -147,33 +154,48 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 	}
 	e.metaCache = metaCache
 
-	cfg := torrent.NewDefaultClientConfig()
-	cfg.DataDir = e.downloadDir
-	cfg.ListenPort = 0
-	cfg.NoDHT = false
-	cfg.Seed = true
-	cfg.AcceptPeerConnections = true
-	cfg.NoDefaultPortForwarding = false
-	cfg.EstablishedConnsPerTorrent = 120
-	cfg.HalfOpenConnsPerTorrent = 60
-	cfg.TotalHalfOpenConns = 250
-	cfg.TorrentPeersHighWater = 600
-	cfg.TorrentPeersLowWater = 100
-	cfg.HeaderObfuscationPolicy = torrent.HeaderObfuscationPolicy{
-		Preferred:        true,
-		RequirePreferred: false,
+	buildCfg := func(port int) *torrent.ClientConfig {
+		cfg := torrent.NewDefaultClientConfig()
+		cfg.DataDir = e.downloadDir
+		cfg.ListenPort = port
+		cfg.NoDHT = false
+		cfg.Seed = true
+		cfg.DisableIPv6 = false
+		cfg.DisableUTP = false
+		cfg.DisableTCP = false
+		cfg.AcceptPeerConnections = true
+		cfg.NoDefaultPortForwarding = false
+		cfg.EstablishedConnsPerTorrent = 200
+		cfg.HalfOpenConnsPerTorrent = 80
+		cfg.TotalHalfOpenConns = 400
+		cfg.TorrentPeersHighWater = 1000
+		cfg.TorrentPeersLowWater = 200
+		cfg.NominalDialTimeout = 8 * time.Second
+		cfg.MinDialTimeout = 3 * time.Second
+		cfg.HandshakesTimeout = 10 * time.Second
+		cfg.HeaderObfuscationPolicy = torrent.HeaderObfuscationPolicy{
+			Preferred:        true,
+			RequirePreferred: false,
+		}
+		cfg.HTTPProxy = e.proxyFunc
+		cfg.HTTPUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Downloader/1.0"
+		return cfg
 	}
-	cfg.HTTPProxy = e.proxyFunc
-	cfg.HTTPUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Downloader/1.0"
 
-	client, err := torrent.NewClient(cfg)
+	// Prefer fixed listen port (51413 by default) so router port-forwarding & UPnP stay stable;
+	// automatically fall back to ephemeral port 0 if occupied.
+	client, err := torrent.NewClient(buildCfg(e.listenPort))
+	if err != nil && e.listenPort != 0 {
+		client, err = torrent.NewClient(buildCfg(0))
+	}
 	if err != nil {
 		cancel()
 		return nil, fmt.Errorf("init torrent client: %w", err)
 	}
 	e.client = client
 
-	e.logEvent("ENGINE_START listenPort=%d proxy=%q downloadDir=%q", client.LocalPort(), e.proxyURL, e.downloadDir)
+	e.logEvent("ENGINE_START listenPort=%d configuredPort=%d hasIPv6=%v proxy=%q downloadDir=%q",
+		client.LocalPort(), e.listenPort, e.hasIPv6, e.proxyURL, e.downloadDir)
 	if addrs, dnsErr := net.LookupHost("tracker.opentrackr.org"); dnsErr == nil {
 		e.logEvent("DNS_CHECK tracker.opentrackr.org -> %v", addrs)
 	}
@@ -258,6 +280,7 @@ func (e *Engine) GetSettings() Settings {
 	return Settings{
 		ProxyURL:    e.proxyURL,
 		DownloadDir: e.downloadDir,
+		ListenPort:  e.listenPort,
 	}
 }
 
@@ -273,8 +296,14 @@ func (e *Engine) UpdateSettings(s Settings) error {
 		}
 		p = check
 	}
+	if s.ListenPort < 0 || s.ListenPort > 65535 {
+		return fmt.Errorf("invalid listenPort: %d", s.ListenPort)
+	}
 	e.mu.Lock()
 	e.proxyURL = p
+	if s.ListenPort >= 0 {
+		e.listenPort = s.ListenPort
+	}
 	if p != "" {
 		_ = os.Setenv("HTTP_PROXY", p)
 		_ = os.Setenv("HTTPS_PROXY", p)
@@ -305,6 +334,36 @@ func (e *Engine) loadSettings() {
 		_ = os.Setenv("HTTP_PROXY", e.proxyURL)
 		_ = os.Setenv("HTTPS_PROXY", e.proxyURL)
 	}
+	if s.ListenPort > 0 && s.ListenPort <= 65535 {
+		e.listenPort = s.ListenPort
+	}
+}
+
+// HasGlobalIPv6 checks whether this host has a globally routable unicast IPv6 address.
+func HasGlobalIPv6() bool {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var ip net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			ip = v.IP
+		case *net.IPAddr:
+			ip = v.IP
+		}
+		if ip == nil || ip.To4() != nil {
+			continue
+		}
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsPrivate() {
+			continue
+		}
+		if ip.IsGlobalUnicast() {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) saveSettings() {
@@ -604,6 +663,21 @@ func (e *Engine) InjectTrackers(taskID string, urls []string) error {
 	return nil
 }
 
+// ReannounceTask re-injects the latest curated tracker pool into a BT task to force fresh peer discovery.
+func (e *Engine) ReannounceTask(taskID string) error {
+	tiers := e.trackerPool.Tiers()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	entry, ok := e.btTasks[taskID]
+	if !ok {
+		return fmt.Errorf("BT task not found")
+	}
+	entry.torrent.AddTrackers(tiers)
+	entry.trackerCount = len(tiers)
+	e.logEvent("REANNOUNCE id=%s trackers=%d", taskID[:minInt(12, len(taskID))], len(tiers))
+	return nil
+}
+
 func (e *Engine) SetFileSelected(taskID string, fileIdx int, selected bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -748,7 +822,9 @@ func (e *Engine) GlobalStats() GlobalStats {
 	gs.TrackerCount = len(e.trackerPool.List())
 	gs.DownloadDir = e.DownloadDir()
 	gs.ProxyURL = e.GetSettings().ProxyURL
+	gs.HasIPv6 = e.hasIPv6
 	if e.client != nil {
+		gs.ListenPort = e.client.LocalPort()
 		for _, srv := range e.client.DhtServers() {
 			if raw, err := json.Marshal(srv.Stats()); err == nil {
 				var ds struct {
@@ -788,6 +864,7 @@ func (e *Engine) GetDebugStatus() string {
 		}
 	}
 	fmt.Fprintf(&buf, "Configured Proxy: %q\n", e.GetSettings().ProxyURL)
+	fmt.Fprintf(&buf, "Global IPv6 Ready: %v (开启路由器 IPv6 可绕过 IPv4 NAT 显著提升 BT 连通率)\n", e.hasIPv6)
 	fmt.Fprintf(&buf, "Tracker Pool Size: %d\n\n", len(e.trackerPool.List()))
 
 	if e.client != nil {

@@ -100,6 +100,9 @@ function render() {
   document.getElementById("global-up").textContent = fmtSpeed(state.stats.uploadSpeed || 0);
   document.getElementById("global-trackers").textContent = `${state.stats.trackerCount || 0} 个`;
   document.getElementById("global-dht").textContent = `${state.stats.dhtNodes || 0} 个`;
+  const portTxt = state.stats.listenPort ? `:${state.stats.listenPort}` : "--";
+  const v6Txt = state.stats.hasIPv6 ? "IPv6✓" : "仅IPv4";
+  document.getElementById("global-net").textContent = `${portTxt} · ${v6Txt}`;
 
   document.getElementById("count-all").textContent = state.tasks.length;
   document.getElementById("count-active").textContent = state.tasks.filter(
@@ -175,6 +178,7 @@ function renderTaskCard(t) {
             <span class="badge ${st.cls}">${st.text}</span>
             ${t.metadataSource ? `<span class="badge">${metaLabel(t.metadataSource)}</span>` : ""}
             ${(t.webSeeds || []).length > 0 ? `<span class="badge badge-ok">WebSeed ×${t.webSeeds.length}</span>` : ""}
+            ${t.status === "resolving" && (Date.now() / 1000 - (t.createdAt || 0) > 90) && (t.totalPeers || 0) <= 1 ? `<span class="badge badge-err">公网无源/疑似死种，建议换源或导入 .torrent</span>` : ""}
           </div>
         </div>
         <div class="task-actions">
@@ -192,7 +196,8 @@ function renderTaskCard(t) {
           }
           ${
             t.kind !== "http"
-              ? `<button class="btn-ghost" onclick="openWebSeedModal('${t.id}')">加速源</button>`
+              ? `<button class="btn-ghost" onclick="reannounceTask('${t.id}')" title="刷新 Tracker 与节点发现">刷新节点</button>
+                 <button class="btn-ghost" onclick="openWebSeedModal('${t.id}')">加速源</button>`
               : ""
           }
           ${
@@ -243,6 +248,11 @@ window.pauseTask = async function (id) {
 
 window.resumeTask = async function (id) {
   await apiFetch(`/api/tasks/${id}/resume`, { method: "POST" });
+  poll();
+};
+
+window.reannounceTask = async function (id) {
+  await apiFetch(`/api/tasks/${id}/reannounce`, { method: "POST" });
   poll();
 };
 
@@ -328,19 +338,21 @@ document.getElementById("btn-settings").addEventListener("click", async () => {
   try {
     const s = await apiFetch("/api/settings");
     document.getElementById("input-proxy-url").value = s.proxyUrl || "";
+    document.getElementById("input-listen-port").value = s.listenPort || 51413;
   } catch (e) {}
   document.getElementById("modal-settings").classList.remove("hidden");
 });
 
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
   const proxyUrl = document.getElementById("input-proxy-url").value.trim();
+  const listenPort = parseInt(document.getElementById("input-listen-port").value.trim() || "51413", 10);
   const errEl = document.getElementById("settings-error");
   errEl.classList.add("hidden");
   try {
     await apiFetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ proxyUrl }),
+      body: JSON.stringify({ proxyUrl, listenPort: isNaN(listenPort) ? 51413 : listenPort }),
     });
     closeModal("modal-settings");
     poll();

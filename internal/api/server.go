@@ -257,6 +257,12 @@ func (s *Server) handleTaskAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case "reannounce":
+		if err := s.eng.ReannounceTask(taskID); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case "file":
 		var req struct {
 			Index    int  `json:"index"`

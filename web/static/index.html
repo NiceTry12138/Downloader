@@ -56,6 +56,10 @@
           <span class="stat-label">DHT 节点</span>
           <span class="stat-val" id="global-dht">0</span>
         </div>
+        <div class="stat-row">
+          <span class="stat-label">BT 端口 / IPv6</span>
+          <span class="stat-val" id="global-net">--</span>
+        </div>
         <button id="btn-open-dir" class="btn-ghost full-width" title="打开默认下载目录">
           📂 打开下载目录
         </button>
@@ -146,6 +150,8 @@
       <div class="modal-body">
         <label class="field-label">HTTP / SOCKS5 代理地址（留空则直连或跟随环境变量）</label>
         <textarea id="input-proxy-url" rows="1" placeholder="http://127.0.0.1:7890"></textarea>
+        <label class="field-label">BT 固定监听端口（默认 51413，便于路由器端口映射/UPnP；改后重启生效）</label>
+        <textarea id="input-listen-port" rows="1" placeholder="51413"></textarea>
         <div id="settings-error" class="error-banner hidden"></div>
       </div>
       <div class="modal-footer">
