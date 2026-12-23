@@ -26,9 +26,10 @@ func main() {
 	dirFlag := flag.String("dir", defaultDownloadDir, "Directory to save downloaded files")
 	stateFlag := flag.String("state", defaultStateDir, "Directory for metadata cache and task state")
 	tokenFlag := flag.String("token", "", "Optional auth token (recommended when running as public relay server)")
+	maxUploadFlag := flag.Int("max-upload", 0, "Max BT upload rate in KB/s (0 = unlimited, e.g. 32 for 32 KB/s)")
 	flag.Parse()
 
-	eng, err := engine.NewEngine(*dirFlag, *stateFlag)
+	eng, err := engine.NewEngine(*dirFlag, *stateFlag, *maxUploadFlag)
 	if err != nil {
 		log.Fatalf("engine init failed: %v", err)
 	}

@@ -20,6 +20,7 @@ import (
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
+	"golang.org/x/time/rate"
 )
 
 type FileSnapshot struct {
@@ -119,6 +120,7 @@ type Engine struct {
 	relayURL    string
 	relayToken  string
 	listenPort  int
+	maxUploadKB int
 	hasIPv6     bool
 
 	btTasks   map[string]*btTaskEntry
@@ -129,7 +131,7 @@ type Engine struct {
 	cancel context.CancelFunc
 }
 
-func NewEngine(downloadDir, stateDir string) (*Engine, error) {
+func NewEngine(downloadDir, stateDir string, maxUploadKB int) (*Engine, error) {
 	if err := os.MkdirAll(downloadDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create download dir: %w", err)
 	}
@@ -143,6 +145,7 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 		downloadDir: downloadDir,
 		stateDir:    stateDir,
 		listenPort:  51413,
+		maxUploadKB: maxUploadKB,
 		hasIPv6:     HasGlobalIPv6(),
 		btTasks:     make(map[string]*btTaskEntry),
 		httpTasks:   make(map[string]*HTTPTask),
@@ -175,6 +178,14 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 		cfg.NominalDialTimeout = 8 * time.Second
 		cfg.MinDialTimeout = 3 * time.Second
 		cfg.HandshakesTimeout = 10 * time.Second
+		if e.maxUploadKB > 0 {
+			limitBytes := e.maxUploadKB * 1024
+			burst := limitBytes * 2
+			if burst < 64*1024 {
+				burst = 64 * 1024
+			}
+			cfg.UploadRateLimiter = rate.NewLimiter(rate.Limit(limitBytes), burst)
+		}
 		cfg.HeaderObfuscationPolicy = torrent.HeaderObfuscationPolicy{
 			Preferred:        true,
 			RequirePreferred: false,
@@ -196,8 +207,8 @@ func NewEngine(downloadDir, stateDir string) (*Engine, error) {
 	}
 	e.client = client
 
-	e.logEvent("ENGINE_START listenPort=%d configuredPort=%d hasIPv6=%v proxy=%q downloadDir=%q",
-		client.LocalPort(), e.listenPort, e.hasIPv6, e.proxyURL, e.downloadDir)
+	e.logEvent("ENGINE_START listenPort=%d configuredPort=%d maxUploadKB=%d hasIPv6=%v proxy=%q downloadDir=%q",
+		client.LocalPort(), e.listenPort, e.maxUploadKB, e.hasIPv6, e.proxyURL, e.downloadDir)
 	if addrs, dnsErr := net.LookupHost("tracker.opentrackr.org"); dnsErr == nil {
 		e.logEvent("DNS_CHECK tracker.opentrackr.org -> %v", addrs)
 	}

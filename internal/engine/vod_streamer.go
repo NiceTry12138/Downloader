@@ -121,16 +121,72 @@ func BoostMediaHeaderAndFooter(t *torrent.Torrent, f *torrent.File) {
 	setRangePriority(fileOffset+fileLen-tailBytes, fileOffset+fileLen, torrent.PiecePriorityHigh)
 }
 
+// BoostMediaForActivePlayback elevates the immediate head (4 MB) and tail (8 MB)
+// of the file to PiecePriorityNow so MP4 moov atoms and first frames complete first.
+func BoostMediaForActivePlayback(t *torrent.Torrent, f *torrent.File) {
+	if t == nil || f == nil || f.Length() <= 0 {
+		return
+	}
+	info := t.Info()
+	if info == nil || info.PieceLength <= 0 {
+		return
+	}
+	pieceLen := info.PieceLength
+	fileOffset := f.Offset()
+	fileLen := f.Length()
+	numPieces := t.NumPieces()
+
+	setNow := func(startByte, endByte int64) {
+		if endByte <= startByte {
+			return
+		}
+		firstPiece := int(startByte / pieceLen)
+		lastPiece := int((endByte - 1) / pieceLen)
+		if firstPiece < 0 {
+			firstPiece = 0
+		}
+		if lastPiece >= numPieces {
+			lastPiece = numPieces - 1
+		}
+		for i := firstPiece; i <= lastPiece; i++ {
+			t.Piece(i).SetPriority(torrent.PiecePriorityNow)
+		}
+	}
+
+	head := int64(4 * 1024 * 1024)
+	if head > fileLen {
+		head = fileLen
+	}
+	tail := int64(8 * 1024 * 1024)
+	if tail > fileLen {
+		tail = fileLen
+	}
+	setNow(fileOffset, fileOffset+head)
+	setNow(fileOffset+fileLen-tail, fileOffset+fileLen)
+}
+
 // ServeTorrentFileStream serves a torrent file over HTTP with full Range / 206 Partial Content support
 // so WKWebView <video>, QuickTime, IINA, or VLC can play and seek while downloading.
 func ServeTorrentFileStream(w http.ResponseWriter, r *http.Request, t *torrent.Torrent, f *torrent.File) {
-	// Ensure the file is selected and head/tail pieces are prioritized.
+	// Ensure the file is selected and head/tail moov pieces get immediate PiecePriorityNow.
 	f.Download()
 	BoostMediaHeaderAndFooter(t, f)
+	BoostMediaForActivePlayback(t, f)
 
 	reader := f.NewReader()
 	defer reader.Close()
 	reader.SetResponsive()
+
+	// Cancel blocked reads immediately if the player disconnects or seeks away.
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-r.Context().Done():
+			_ = reader.Close()
+		case <-done:
+		}
+	}()
 
 	// Dynamic readahead: 8 MB or 5% of file (capped at 16 MB)
 	readahead := f.Length() / 20
