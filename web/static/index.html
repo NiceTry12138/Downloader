@@ -20,6 +20,11 @@
 
       <button id="btn-new-task" class="btn-primary full-width">+ 新建下载</button>
 
+      <div class="mode-switch" title="切换本地下载引擎或公网 VPS 云端中转引擎">
+        <button id="mode-local" class="mode-btn active">💻 本地引擎</button>
+        <button id="mode-relay" class="mode-btn">☁️ 云端中转</button>
+      </div>
+
       <nav class="nav-list">
         <button class="nav-item active" data-filter="all">
           <span>全部任务</span>
@@ -63,8 +68,8 @@
         <button id="btn-open-dir" class="btn-ghost full-width" title="打开默认下载目录">
           📂 打开下载目录
         </button>
-        <button id="btn-settings" class="btn-ghost full-width" title="配置 HTTP/SOCKS 代理">
-          ⚙️ 代理设置
+        <button id="btn-settings" class="btn-ghost full-width" title="配置代理、端口与云端中转服务器">
+          ⚙️ 网络 / 中转设置
         </button>
         <button id="btn-debug" class="btn-ghost full-width" title="查看 Tracker / DHT / Peer 诊断日志">
           🩺 诊断日志
@@ -144,14 +149,18 @@
     <div class="modal-backdrop"></div>
     <div class="modal-card">
       <div class="modal-header">
-        <h2>网络代理设置</h2>
+        <h2>网络、端口与云端中转设置</h2>
         <button class="icon-btn" data-close="modal-settings">✕</button>
       </div>
       <div class="modal-body">
         <label class="field-label">HTTP / SOCKS5 代理地址（留空则直连或跟随环境变量）</label>
         <textarea id="input-proxy-url" rows="1" placeholder="http://127.0.0.1:7890"></textarea>
-        <label class="field-label">BT 固定监听端口（默认 51413，便于路由器端口映射/UPnP；改后重启生效）</label>
+        <label class="field-label">BT 固定监听端口（默认 51413，改后重启生效）</label>
         <textarea id="input-listen-port" rows="1" placeholder="51413"></textarea>
+        <label class="field-label">☁️ 云端中转服务器地址（Relay URL，例：http://你的公网IP:8787）</label>
+        <textarea id="input-relay-url" rows="1" placeholder="http://1.2.3.4:8787"></textarea>
+        <label class="field-label">☁️ 云端中转访问密钥（Relay Token，对应服务端 -token 参数）</label>
+        <textarea id="input-relay-token" rows="1" placeholder="mysecret123"></textarea>
         <div id="settings-error" class="error-banner hidden"></div>
       </div>
       <div class="modal-footer">

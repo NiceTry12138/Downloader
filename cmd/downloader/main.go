@@ -22,9 +22,10 @@ func main() {
 	defaultDownloadDir := filepath.Join(homeDir, "Downloads", "Downloader")
 	defaultStateDir := filepath.Join(homeDir, ".downloader")
 
-	addrFlag := flag.String("addr", "127.0.0.1:0", "HTTP listen address (use :0 for random free port)")
+	addrFlag := flag.String("addr", "127.0.0.1:0", "HTTP listen address (use 0.0.0.0:8787 for public relay server)")
 	dirFlag := flag.String("dir", defaultDownloadDir, "Directory to save downloaded files")
 	stateFlag := flag.String("state", defaultStateDir, "Directory for metadata cache and task state")
+	tokenFlag := flag.String("token", "", "Optional auth token (recommended when running as public relay server)")
 	flag.Parse()
 
 	eng, err := engine.NewEngine(*dirFlag, *stateFlag)
@@ -34,6 +35,9 @@ func main() {
 	defer eng.Close()
 
 	srv := api.NewServer(eng)
+	if *tokenFlag != "" {
+		srv.SetAuthToken(*tokenFlag)
+	}
 
 	ln, err := net.Listen("tcp", *addrFlag)
 	if err != nil {

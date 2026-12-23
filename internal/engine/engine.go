@@ -67,12 +67,15 @@ type GlobalStats struct {
 	HasIPv6       bool   `json:"hasIPv6"`
 	DownloadDir   string `json:"downloadDir"`
 	ProxyURL      string `json:"proxyUrl"`
+	RelayURL      string `json:"relayUrl"`
 }
 
 type Settings struct {
 	ProxyURL    string `json:"proxyUrl"`
 	DownloadDir string `json:"downloadDir"`
 	ListenPort  int    `json:"listenPort"`
+	RelayURL    string `json:"relayUrl"`
+	RelayToken  string `json:"relayToken"`
 }
 
 type persistedTask struct {
@@ -113,6 +116,8 @@ type Engine struct {
 	downloadDir string
 	stateDir    string
 	proxyURL    string
+	relayURL    string
+	relayToken  string
 	listenPort  int
 	hasIPv6     bool
 
@@ -278,6 +283,8 @@ func (e *Engine) GetSettings() Settings {
 		ProxyURL:    e.proxyURL,
 		DownloadDir: e.downloadDir,
 		ListenPort:  e.listenPort,
+		RelayURL:    e.relayURL,
+		RelayToken:  e.relayToken,
 	}
 }
 
@@ -293,11 +300,22 @@ func (e *Engine) UpdateSettings(s Settings) error {
 		}
 		p = check
 	}
+	rURL := strings.TrimRight(strings.TrimSpace(s.RelayURL), "/")
+	if rURL != "" {
+		if !strings.Contains(rURL, "://") {
+			rURL = "http://" + rURL
+		}
+		if _, err := url.Parse(rURL); err != nil {
+			return fmt.Errorf("invalid relay URL: %w", err)
+		}
+	}
 	if s.ListenPort < 0 || s.ListenPort > 65535 {
 		return fmt.Errorf("invalid listenPort: %d", s.ListenPort)
 	}
 	e.mu.Lock()
 	e.proxyURL = p
+	e.relayURL = rURL
+	e.relayToken = strings.TrimSpace(s.RelayToken)
 	if s.ListenPort >= 0 {
 		e.listenPort = s.ListenPort
 	}
@@ -334,6 +352,8 @@ func (e *Engine) loadSettings() {
 	if s.ListenPort > 0 && s.ListenPort <= 65535 {
 		e.listenPort = s.ListenPort
 	}
+	e.relayURL = strings.TrimRight(strings.TrimSpace(s.RelayURL), "/")
+	e.relayToken = strings.TrimSpace(s.RelayToken)
 }
 
 // HasGlobalIPv6 checks whether this host has a globally routable unicast IPv6 address.
@@ -818,7 +838,9 @@ func (e *Engine) GlobalStats() GlobalStats {
 	gs.TotalCount = len(tasks)
 	gs.TrackerCount = len(e.trackerPool.List())
 	gs.DownloadDir = e.DownloadDir()
-	gs.ProxyURL = e.GetSettings().ProxyURL
+	st := e.GetSettings()
+	gs.ProxyURL = st.ProxyURL
+	gs.RelayURL = st.RelayURL
 	gs.HasIPv6 = e.hasIPv6
 	if e.client != nil {
 		gs.ListenPort = e.client.LocalPort()

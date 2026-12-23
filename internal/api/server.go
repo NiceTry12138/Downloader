@@ -1,11 +1,14 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -17,9 +20,10 @@ import (
 )
 
 type Server struct {
-	eng     *engine.Engine
-	baseURL string
-	mux     *http.ServeMux
+	eng       *engine.Engine
+	baseURL   string
+	authToken string
+	mux       *http.ServeMux
 }
 
 func NewServer(eng *engine.Engine) *Server {
@@ -35,13 +39,42 @@ func (s *Server) SetBaseURL(u string) {
 	s.baseURL = strings.TrimRight(u, "/")
 }
 
+func (s *Server) SetAuthToken(token string) {
+	s.authToken = strings.TrimSpace(token)
+}
+
+func (s *Server) isAuthorized(r *http.Request) bool {
+	if s.authToken == "" {
+		return true
+	}
+	// Check Bearer header first, then ?token= query param (for <video> / external players)
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) == 1 {
+			return true
+		}
+	}
+	if qTok := r.URL.Query().Get("token"); qTok != "" {
+		if subtle.ConstantTimeCompare([]byte(qTok), []byte(s.authToken)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
+	}
+	if s.authToken != "" && (strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/stream/")) {
+		if !s.isAuthorized(r) {
+			writeErr(w, http.StatusUnauthorized, "unauthorized: missing or invalid token")
+			return
+		}
 	}
 	s.mux.ServeHTTP(w, r)
 }
@@ -56,6 +89,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/tasks/", s.handleTaskAction)
 	s.mux.HandleFunc("/api/open-folder", s.handleOpenFolder)
 	s.mux.HandleFunc("/api/open-player", s.handleOpenExternalPlayer)
+	s.mux.HandleFunc("/api/relay/", s.handleRelayProxy)
+	s.mux.HandleFunc("/api/pull-from-relay", s.handlePullFromRelay)
 	s.mux.HandleFunc("/stream/", s.handleStream)
 
 	staticFS, err := fs.Sub(web.StaticFiles, "static")
@@ -351,6 +386,68 @@ func (s *Server) handleOpenExternalPlayer(w http.ResponseWriter, r *http.Request
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleRelayProxy(w http.ResponseWriter, r *http.Request) {
+	settings := s.eng.GetSettings()
+	if settings.RelayURL == "" {
+		writeErr(w, http.StatusBadRequest, "未配置云端中转服务器地址（请在左下角「⚙️ 代理/中转设置」填写）")
+		return
+	}
+	target, err := url.Parse(settings.RelayURL)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid relay URL: "+err.Error())
+		return
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	origDirector := proxy.Director
+	proxy.Director = func(req *http.Request) {
+		origDirector(req)
+		req.Host = target.Host
+		subPath := strings.TrimPrefix(r.URL.Path, "/api/relay")
+		if !strings.HasPrefix(subPath, "/") {
+			subPath = "/" + subPath
+		}
+		req.URL.Path = subPath
+		req.URL.RawPath = ""
+		if settings.RelayToken != "" {
+			req.Header.Set("Authorization", "Bearer "+settings.RelayToken)
+		}
+	}
+	proxy.ErrorHandler = func(rw http.ResponseWriter, req *http.Request, pErr error) {
+		writeErr(rw, http.StatusBadGateway, fmt.Sprintf("无法连接云端中转服务器 (%s): %v", settings.RelayURL, pErr))
+	}
+	proxy.ServeHTTP(w, r)
+}
+
+func (s *Server) handlePullFromRelay(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	settings := s.eng.GetSettings()
+	if settings.RelayURL == "" {
+		writeErr(w, http.StatusBadRequest, "relay URL not configured")
+		return
+	}
+	var req struct {
+		TaskID  string `json:"taskId"`
+		FileIdx int    `json:"fileIdx"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.TaskID == "" {
+		writeErr(w, http.StatusBadRequest, "taskId is required")
+		return
+	}
+	pullURL := fmt.Sprintf("%s/stream/%s/%d", settings.RelayURL, req.TaskID, req.FileIdx)
+	if settings.RelayToken != "" {
+		pullURL += "?token=" + url.QueryEscape(settings.RelayToken)
+	}
+	snap, err := s.eng.AddHTTP(pullURL)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, snap)
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

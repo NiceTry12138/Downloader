@@ -30,10 +30,12 @@ jobs:
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go test -v ./...
 
-      - name: Cross-compile Go core engine (darwin/arm64)
+      - name: Cross-compile Go core engine (darwin/arm64 + linux/amd64 + linux/arm64)
         run: |
           mkdir -p build
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/downloader-core ./cmd/downloader
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o build/downloader-core-linux-amd64 ./cmd/downloader
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o build/downloader-core-linux-arm64 ./cmd/downloader
 
       - name: Assemble Downloader.app bundle
         run: |
@@ -52,7 +54,7 @@ jobs:
           tar -xzf build/rcodesign.tar.gz -C build
           build/apple-codesign-0.29.0-x86_64-unknown-linux-musl/rcodesign sign "$APP_DIR"
           (cd build && zip -qr Downloader-macOS-arm64.zip Downloader.app)
-          sha256sum build/Downloader-macOS-arm64.zip build/downloader-core > build/SHA256SUMS.txt
+          sha256sum build/Downloader-macOS-arm64.zip build/downloader-core build/downloader-core-linux-amd64 build/downloader-core-linux-arm64 > build/SHA256SUMS.txt
           ls -lh build/
 
       - name: Publish GitHub Release
@@ -64,15 +66,21 @@ jobs:
           gh release create "$TAG" \
             build/Downloader-macOS-arm64.zip \
             build/downloader-core \
+            build/downloader-core-linux-amd64 \
+            build/downloader-core-linux-arm64 \
             build/SHA256SUMS.txt \
-            --title "Downloader ${TAG} (macOS arm64)" \
-            --notes "Automated macOS arm64 build for commit ${GITHUB_SHA}.
+            --title "Downloader ${TAG} (macOS + Linux Relay)" \
+            --notes "Automated build for commit ${GITHUB_SHA}.
 
           ### Included Assets
-          - \`Downloader-macOS-arm64.zip\`: Native macOS \`Downloader.app\` (AppKit + WKWebView + embedded Go BT/Magnet/VOD core)
-          - \`downloader-core\`: Standalone Go engine binary (headless / browser mode)
+          - \`Downloader-macOS-arm64.zip\`: Native macOS \`Downloader.app\` (ad-hoc signed with rcodesign)
+          - \`downloader-core\`: Standalone macOS arm64 Go engine binary
+          - \`downloader-core-linux-amd64\`: Linux x86_64 public-IP Relay / Seedbox server binary
+          - \`downloader-core-linux-arm64\`: Linux ARM64 public-IP Relay / Seedbox server binary
           - \`SHA256SUMS.txt\`: Checksums
 
-          ### First-Run Tip on macOS
-          After unzipping, run:
-          \`xattr -dr com.apple.quarantine Downloader.app && codesign --force --deep --sign - Downloader.app\`"
+          ### Deploy Linux Relay Server (1 command)
+          \`\`\`bash
+          chmod +x downloader-core-linux-amd64
+          ./downloader-core-linux-amd64 -addr 0.0.0.0:8787 -token your_secret_token -dir ./downloads
+          \`\`\`"

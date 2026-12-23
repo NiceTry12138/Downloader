@@ -1,4 +1,6 @@
 const state = {
+  mode: "local", // "local" | "relay"
+  relayError: "",
   tasks: [],
   stats: {},
   filter: "all",
@@ -6,6 +8,10 @@ const state = {
   expanded: new Set(),
   currentStream: null, // { taskId, fileIdx, url, name }
 };
+
+function apiPrefix() {
+  return state.mode === "relay" ? "/api/relay" : "";
+}
 
 function fmtBytes(n) {
   if (!n || n <= 0) return "0 B";
@@ -74,13 +80,19 @@ async function apiFetch(path, opts = {}) {
 
 async function poll() {
   try {
-    const data = await apiFetch("/api/tasks");
+    const data = await apiFetch(`${apiPrefix()}/api/tasks`);
+    state.relayError = "";
     state.tasks = data.tasks || [];
     state.stats = data.stats || {};
     render();
     updatePlayerMeta();
   } catch (e) {
-    // ignore transient poll errors
+    if (state.mode === "relay") {
+      state.relayError = e.message || "无法连接云端中转服务器";
+      state.tasks = [];
+      state.stats = {};
+      render();
+    }
   }
 }
 
@@ -118,11 +130,21 @@ function render() {
   const list = getFilteredTasks();
   const container = document.getElementById("task-list");
 
+  if (state.mode === "relay" && state.relayError) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <div class="empty-icon">☁️</div>
+        <div class="empty-title">云端中转未连接</div>
+        <div class="empty-desc">${escapeHTML(state.relayError)}<br/><br/>请点击左下角「⚙️ 网络 / 中转设置」填写你的公网服务器地址与密钥。</div>
+      </div>`;
+    return;
+  }
+
   if (list.length === 0) {
     container.innerHTML = `
       <div class="empty-state">
-        <div class="empty-icon">🧲</div>
-        <div class="empty-title">暂无匹配任务</div>
+        <div class="empty-icon">${state.mode === "relay" ? "☁️" : "🧲"}</div>
+        <div class="empty-title">${state.mode === "relay" ? "云端中转暂无任务" : "暂无匹配任务"}</div>
         <div class="empty-desc">点击左上角「新建下载」添加磁力链接、.torrent 种子或 HTTP 链接，支持视频边下边播。</div>
       </div>`;
     return;
@@ -159,6 +181,11 @@ function renderTaskCard(t) {
               ${
                 f.playable
                   ? `<button class="btn-stream small" onclick="openPlayer('${t.id}', ${f.index}, '${escapeHTML(f.path).replace(/'/g, "\\'")}')">▶ 边下边播</button>`
+                  : ""
+              }
+              ${
+                state.mode === "relay"
+                  ? `<button class="btn-ghost small" onclick="pullFromRelay('${t.id}', ${f.index})">⬇ 拉回本机</button>`
                   : ""
               }
             </div>
@@ -242,28 +269,41 @@ window.toggleExpand = function (id) {
 };
 
 window.pauseTask = async function (id) {
-  await apiFetch(`/api/tasks/${id}/pause`, { method: "POST" });
+  await apiFetch(`${apiPrefix()}/api/tasks/${id}/pause`, { method: "POST" });
   poll();
 };
 
 window.resumeTask = async function (id) {
-  await apiFetch(`/api/tasks/${id}/resume`, { method: "POST" });
+  await apiFetch(`${apiPrefix()}/api/tasks/${id}/resume`, { method: "POST" });
   poll();
 };
 
 window.reannounceTask = async function (id) {
-  await apiFetch(`/api/tasks/${id}/reannounce`, { method: "POST" });
+  await apiFetch(`${apiPrefix()}/api/tasks/${id}/reannounce`, { method: "POST" });
   poll();
+};
+
+window.pullFromRelay = async function (taskId, fileIdx) {
+  try {
+    await apiFetch("/api/pull-from-relay", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ taskId, fileIdx }),
+    });
+    alert("已加入「💻 本地引擎」高速拉回队列！切换到本地引擎可查看拉回进度。");
+  } catch (e) {
+    alert(`拉回失败：${e.message}`);
+  }
 };
 
 window.removeTask = async function (id) {
   const deleteFiles = confirm("是否同时删除已下载的本地文件？\n点「确定」删除文件，点「取消」仅移除任务记录。");
-  await apiFetch(`/api/tasks/${id}?deleteFiles=${deleteFiles}`, { method: "DELETE" });
+  await apiFetch(`${apiPrefix()}/api/tasks/${id}?deleteFiles=${deleteFiles}`, { method: "DELETE" });
   poll();
 };
 
 window.toggleFile = async function (taskId, index, selected) {
-  await apiFetch(`/api/tasks/${taskId}/file`, {
+  await apiFetch(`${apiPrefix()}/api/tasks/${taskId}/file`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ index, selected }),
@@ -287,7 +327,7 @@ window.openWebSeedModal = function (taskId) {
 };
 
 window.openPlayer = function (taskId, fileIdx, fileName) {
-  const streamUrl = `${window.location.origin}/stream/${taskId}/${fileIdx}`;
+  const streamUrl = `${window.location.origin}${apiPrefix()}/stream/${taskId}/${fileIdx}`;
   state.currentStream = { taskId, fileIdx, url: streamUrl, name: fileName };
 
   document.getElementById("player-title").textContent = fileName;
@@ -339,6 +379,8 @@ document.getElementById("btn-settings").addEventListener("click", async () => {
     const s = await apiFetch("/api/settings");
     document.getElementById("input-proxy-url").value = s.proxyUrl || "";
     document.getElementById("input-listen-port").value = s.listenPort || 51413;
+    document.getElementById("input-relay-url").value = s.relayUrl || "";
+    document.getElementById("input-relay-token").value = s.relayToken || "";
   } catch (e) {}
   document.getElementById("modal-settings").classList.remove("hidden");
 });
@@ -346,13 +388,20 @@ document.getElementById("btn-settings").addEventListener("click", async () => {
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
   const proxyUrl = document.getElementById("input-proxy-url").value.trim();
   const listenPort = parseInt(document.getElementById("input-listen-port").value.trim() || "51413", 10);
+  const relayUrl = document.getElementById("input-relay-url").value.trim();
+  const relayToken = document.getElementById("input-relay-token").value.trim();
   const errEl = document.getElementById("settings-error");
   errEl.classList.add("hidden");
   try {
     await apiFetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ proxyUrl, listenPort: isNaN(listenPort) ? 51413 : listenPort }),
+      body: JSON.stringify({
+        proxyUrl,
+        listenPort: isNaN(listenPort) ? 51413 : listenPort,
+        relayUrl,
+        relayToken,
+      }),
     });
     closeModal("modal-settings");
     poll();
@@ -362,11 +411,23 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
   }
 });
 
+function setMode(mode) {
+  state.mode = mode;
+  state.relayError = "";
+  state.tasks = [];
+  document.getElementById("mode-local").classList.toggle("active", mode === "local");
+  document.getElementById("mode-relay").classList.toggle("active", mode === "relay");
+  poll();
+}
+
+document.getElementById("mode-local").addEventListener("click", () => setMode("local"));
+document.getElementById("mode-relay").addEventListener("click", () => setMode("relay"));
+
 async function loadDebugLog() {
   const pre = document.getElementById("debug-output");
   pre.textContent = "正在采集 Tracker / DHT / Peer 状态...";
   try {
-    const res = await fetch("/api/debug");
+    const res = await fetch(`${apiPrefix()}/api/debug`);
     pre.textContent = await res.text();
   } catch (e) {
     pre.textContent = `获取诊断日志失败: ${e.message}`;
@@ -401,9 +462,9 @@ document.getElementById("btn-submit-task").addEventListener("click", async () =>
       const fd = new FormData();
       fd.append("file", fileInput.files[0]);
       if (webSeeds.length > 0) fd.append("webSeeds", webSeeds.join("\n"));
-      await apiFetch("/api/tasks/torrent", { method: "POST", body: fd });
+      await apiFetch(`${apiPrefix()}/api/tasks/torrent`, { method: "POST", body: fd });
     } else if (uri) {
-      await apiFetch("/api/tasks", {
+      await apiFetch(`${apiPrefix()}/api/tasks`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ uri, webSeeds }),
@@ -428,7 +489,7 @@ document.getElementById("btn-submit-webseed").addEventListener("click", async ()
   const errEl = document.getElementById("webseed-error");
   errEl.classList.add("hidden");
   try {
-    await apiFetch(`/api/tasks/${taskId}/webseeds`, {
+    await apiFetch(`${apiPrefix()}/api/tasks/${taskId}/webseeds`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ urls }),
