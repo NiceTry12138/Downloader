@@ -3,6 +3,7 @@ package engine
 import (
 	"net/http"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -165,13 +166,82 @@ func BoostMediaForActivePlayback(t *torrent.Torrent, f *torrent.File) {
 	setNow(fileOffset+fileLen-tail, fileOffset+fileLen)
 }
 
+// parseRangeStart extracts the starting byte offset from an HTTP Range header (e.g. "bytes=1048576-").
+func parseRangeStart(rangeHeader string) int64 {
+	if !strings.HasPrefix(rangeHeader, "bytes=") {
+		return 0
+	}
+	spec := strings.TrimPrefix(rangeHeader, "bytes=")
+	if idx := strings.IndexByte(spec, ','); idx >= 0 {
+		spec = spec[:idx]
+	}
+	parts := strings.SplitN(strings.TrimSpace(spec), "-", 2)
+	if len(parts) < 1 || parts[0] == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return n
+}
+
+// BoostSeekRange immediately promotes pieces at the requested seek offset to PiecePriorityNow
+// (first 12 MB) and PiecePriorityNext (next 16 MB) so scrubbing responds as fast as BT peers allow.
+func BoostSeekRange(t *torrent.Torrent, f *torrent.File, startOffset int64) {
+	if t == nil || f == nil || f.Length() <= 0 {
+		return
+	}
+	info := t.Info()
+	if info == nil || info.PieceLength <= 0 {
+		return
+	}
+	pieceLen := info.PieceLength
+	fileOffset := f.Offset()
+	fileLen := f.Length()
+	if startOffset < 0 || startOffset >= fileLen {
+		return
+	}
+	numPieces := t.NumPieces()
+
+	setPrio := func(startByte, endByte int64, prio torrent.PiecePriority) {
+		if endByte > fileOffset+fileLen {
+			endByte = fileOffset + fileLen
+		}
+		if endByte <= startByte {
+			return
+		}
+		firstPiece := int(startByte / pieceLen)
+		lastPiece := int((endByte - 1) / pieceLen)
+		if firstPiece < 0 {
+			firstPiece = 0
+		}
+		if lastPiece >= numPieces {
+			lastPiece = numPieces - 1
+		}
+		for i := firstPiece; i <= lastPiece; i++ {
+			t.Piece(i).SetPriority(prio)
+		}
+	}
+
+	absStart := fileOffset + startOffset
+	setPrio(absStart, absStart+12*1024*1024, torrent.PiecePriorityNow)
+	setPrio(absStart+12*1024*1024, absStart+28*1024*1024, torrent.PiecePriorityNext)
+}
+
 // ServeTorrentFileStream serves a torrent file over HTTP with full Range / 206 Partial Content support
 // so WKWebView <video>, QuickTime, IINA, or VLC can play and seek while downloading.
 func ServeTorrentFileStream(w http.ResponseWriter, r *http.Request, t *torrent.Torrent, f *torrent.File) {
-	// Ensure the file is selected and head/tail moov pieces get immediate PiecePriorityNow.
 	f.Download()
-	BoostMediaHeaderAndFooter(t, f)
-	BoostMediaForActivePlayback(t, f)
+	rangeStart := parseRangeStart(r.Header.Get("Range"))
+	if rangeStart == 0 {
+		// Initial open: prioritize head + tail (moov/cues)
+		BoostMediaHeaderAndFooter(t, f)
+		BoostMediaForActivePlayback(t, f)
+	} else {
+		// Mid-file seek: focus PiecePriorityNow directly on the seek position
+		BoostSeekRange(t, f, rangeStart)
+	}
 
 	reader := f.NewReader()
 	defer reader.Close()
