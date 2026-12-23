@@ -1105,6 +1105,25 @@ func (e *Engine) restoreTasks() {
 			if addErr == nil && snap != nil && item.Paused {
 				_ = e.PauseTask(snap.ID)
 			}
+		} else if item.Kind == "http" && item.URI != "" {
+			id := item.ID
+			if id == "" {
+				id = randomID()
+			}
+			ht, err := NewHTTPTask(id, item.URI, e.DownloadDir())
+			if err != nil {
+				continue
+			}
+			e.mu.Lock()
+			e.httpTasks[id] = ht
+			e.mu.Unlock()
+			if item.Paused {
+				ht.mu.Lock()
+				ht.status = "paused"
+				ht.mu.Unlock()
+			} else {
+				ht.Start(e.ctx)
+			}
 		}
 	}
 }

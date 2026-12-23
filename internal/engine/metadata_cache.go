@@ -115,8 +115,8 @@ func (c *MetadataCache) SaveLocal(infoHashHex string, mi *metainfo.MetaInfo) err
 	return os.Rename(tmp, p)
 }
 
-// LookupPublicCache queries public .torrent metadata caches with a short timeout,
-// verifies SHA-1(info) == infoHashHex, and caches locally on hit.
+// LookupPublicCache queries public .torrent metadata caches concurrently (first valid
+// SHA-1-verified response wins), caching locally on hit. Falls back cleanly on miss.
 func (c *MetadataCache) LookupPublicCache(ctx context.Context, infoHashHex string) (*metainfo.MetaInfo, string, error) {
 	if mi, err := c.LoadLocal(infoHashHex); err == nil {
 		return mi, "local-cache", nil
@@ -126,34 +126,54 @@ func (c *MetadataCache) LookupPublicCache(ctx context.Context, infoHashHex strin
 		fmt.Sprintf("https://itorrents.org/torrent/%s.torrent", upper),
 		fmt.Sprintf("https://torrage.info/torrent.php?h=%s", upper),
 	}
+
+	raceCtx, cancelAll := context.WithTimeout(ctx, 3500*time.Millisecond)
+	defer cancelAll()
+
+	type result struct {
+		mi *metainfo.MetaInfo
+	}
+	resCh := make(chan result, len(mirrors))
+
 	for _, endpoint := range mirrors {
-		reqCtx, cancel := context.WithTimeout(ctx, 3500*time.Millisecond)
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, endpoint, nil)
-		if err != nil {
-			cancel()
-			continue
+		go func(ep string) {
+			req, err := http.NewRequestWithContext(raceCtx, http.MethodGet, ep, nil)
+			if err != nil {
+				resCh <- result{}
+				return
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0 Downloader/1.0")
+			resp, err := c.httpClient.Do(req)
+			if err != nil {
+				resCh <- result{}
+				return
+			}
+			data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+			_ = resp.Body.Close()
+			if readErr != nil || resp.StatusCode != http.StatusOK || len(data) < 64 {
+				resCh <- result{}
+				return
+			}
+			mi, err := metainfo.Load(bytes.NewReader(data))
+			if err != nil || !strings.EqualFold(mi.HashInfoBytes().HexString(), infoHashHex) {
+				resCh <- result{}
+				return
+			}
+			resCh <- result{mi: mi}
+		}(endpoint)
+	}
+
+	for range mirrors {
+		select {
+		case r := <-resCh:
+			if r.mi != nil {
+				cancelAll()
+				_ = c.SaveLocal(infoHashHex, r.mi)
+				return r.mi, "public-cache", nil
+			}
+		case <-raceCtx.Done():
+			return nil, "", fmt.Errorf("metadata lookup timed out")
 		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 Downloader/1.0")
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			cancel()
-			continue
-		}
-		data, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-		_ = resp.Body.Close()
-		cancel()
-		if readErr != nil || resp.StatusCode != http.StatusOK || len(data) < 64 {
-			continue
-		}
-		mi, err := metainfo.Load(bytes.NewReader(data))
-		if err != nil {
-			continue
-		}
-		if !strings.EqualFold(mi.HashInfoBytes().HexString(), infoHashHex) {
-			continue
-		}
-		_ = c.SaveLocal(infoHashHex, mi)
-		return mi, "public-cache", nil
 	}
 	return nil, "", fmt.Errorf("metadata not found in cache")
 }
