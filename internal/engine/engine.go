@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/NiceTry12138/Downloader/internal/accel"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"golang.org/x/time/rate"
@@ -34,27 +36,36 @@ type FileSnapshot struct {
 	BrowserNative  bool    `json:"browserNative"`
 }
 
+type DynamicSource struct {
+	Kind      string `json:"kind"`      // webseed, tracker, edge, http-mirror
+	URL       string `json:"url"`
+	Provider  string `json:"provider"`  // manual, magnet, tracker-pool, registry, feed
+	AddedAt   int64  `json:"addedAt"`
+	ExpiresAt int64  `json:"expiresAt,omitempty"` // 0 = no expiry
+}
+
 type TaskSnapshot struct {
-	ID               string         `json:"id"`
-	Kind             string         `json:"kind"` // magnet, torrent, http
-	Name             string         `json:"name"`
-	Status           string         `json:"status"` // resolving, downloading, seeding, paused, completed, error
-	Error            string         `json:"error,omitempty"`
-	MetadataSource   string         `json:"metadataSource,omitempty"`
-	SavePath         string         `json:"savePath"`
-	TotalBytes       int64          `json:"totalBytes"`
-	CompletedBytes   int64          `json:"completedBytes"`
-	Progress         float64        `json:"progress"`
-	DownloadSpeed    int64          `json:"downloadSpeed"`
-	UploadSpeed      int64          `json:"uploadSpeed"`
-	ETASeconds       int64          `json:"etaSeconds"`
-	ActivePeers      int            `json:"activePeers"`
-	TotalPeers       int            `json:"totalPeers"`
-	ConnectedSeeders int            `json:"connectedSeeders"`
-	TrackerCount     int            `json:"trackerCount"`
-	WebSeeds         []string       `json:"webSeeds,omitempty"`
-	CreatedAt        int64          `json:"createdAt"`
-	Files            []FileSnapshot `json:"files,omitempty"`
+	ID               string          `json:"id"`
+	Kind             string          `json:"kind"` // magnet, torrent, http
+	Name             string          `json:"name"`
+	Status           string          `json:"status"` // resolving, downloading, seeding, paused, completed, error, missing
+	Error            string          `json:"error,omitempty"`
+	MetadataSource   string          `json:"metadataSource,omitempty"`
+	SavePath         string          `json:"savePath"`
+	TotalBytes       int64           `json:"totalBytes"`
+	CompletedBytes   int64           `json:"completedBytes"`
+	Progress         float64         `json:"progress"`
+	DownloadSpeed    int64           `json:"downloadSpeed"`
+	UploadSpeed      int64           `json:"uploadSpeed"`
+	ETASeconds       int64           `json:"etaSeconds"`
+	ActivePeers      int             `json:"activePeers"`
+	TotalPeers       int             `json:"totalPeers"`
+	ConnectedSeeders int             `json:"connectedSeeders"`
+	TrackerCount     int             `json:"trackerCount"`
+	WebSeeds         []string        `json:"webSeeds,omitempty"`
+	Sources          []DynamicSource `json:"sources,omitempty"`
+	CreatedAt        int64           `json:"createdAt"`
+	Files            []FileSnapshot  `json:"files,omitempty"`
 }
 
 type GlobalStats struct {
@@ -72,19 +83,39 @@ type GlobalStats struct {
 }
 
 type Settings struct {
-	ProxyURL    string `json:"proxyUrl"`
-	DownloadDir string `json:"downloadDir"`
-	ListenPort  int    `json:"listenPort"`
-	RelayURL    string `json:"relayUrl"`
-	RelayToken  string `json:"relayToken"`
+	ProxyURL             string `json:"proxyUrl"`
+	DownloadDir          string `json:"downloadDir"`
+	ListenPort           int    `json:"listenPort"`
+	RelayURL             string `json:"relayUrl"`
+	RelayToken           string `json:"relayToken"`
+	AccelEnabled         bool   `json:"accelEnabled,omitempty"`
+	AccelURL             string `json:"accelUrl,omitempty"`
+	AccelToken           string `json:"accelToken,omitempty"`
+	AccelPublishMetadata bool   `json:"accelPublishMetadata,omitempty"`
+	AccelPublishContent  bool   `json:"accelPublishContent,omitempty"`
+	AccelFeedEnabled     bool   `json:"accelFeedEnabled,omitempty"`
+	AccelFeedPubKey      string `json:"accelFeedPubKey,omitempty"`
+}
+
+type SettingsUpdateResult struct {
+	Settings
+	RequiresRestart bool     `json:"requiresRestart"`
+	RestartFields   []string `json:"restartFields,omitempty"`
 }
 
 type persistedTask struct {
-	ID       string   `json:"id"`
-	Kind     string   `json:"kind"`
-	URI      string   `json:"uri"`
-	WebSeeds []string `json:"webSeeds,omitempty"`
-	Paused   bool     `json:"paused,omitempty"`
+	ID            string       `json:"id"`
+	Kind          string       `json:"kind"`
+	URI           string       `json:"uri"`
+	WebSeeds      []string     `json:"webSeeds,omitempty"`
+	Paused        bool         `json:"paused,omitempty"`
+	SelectedFiles map[int]bool `json:"selectedFiles,omitempty"`
+	// HTTP task fields
+	Name      string `json:"name,omitempty"`
+	SavePath  string `json:"savePath,omitempty"`
+	TotalSize int64  `json:"totalSize,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Error     string `json:"error,omitempty"`
 }
 
 type btTaskEntry struct {
@@ -95,7 +126,11 @@ type btTaskEntry struct {
 	metadataSource string
 	torrent        *torrent.Torrent
 	webSeeds       []string
+	webSeedSet     map[string]struct{}
+	trackerSet     map[string]struct{}
+	sources        []DynamicSource
 	trackerCount   int
+	lastFeedSeq    uint64
 	paused         bool
 	createdAt      time.Time
 
@@ -110,22 +145,38 @@ type btTaskEntry struct {
 }
 
 type Engine struct {
-	mu          sync.RWMutex
-	client      *torrent.Client
-	metaCache   *MetadataCache
-	trackerPool *TrackerPool
-	downloadDir string
-	stateDir    string
-	proxyURL    string
-	relayURL    string
-	relayToken  string
-	listenPort  int
-	maxUploadKB int
-	hasIPv6     bool
+	mu                sync.RWMutex
+	client            *torrent.Client
+	metaCache         *MetadataCache
+	trackerPool       *TrackerPool
+	accelMetaStore    *accel.MetadataStore
+	accelContentStore *accel.ContentStore
+	accelFeedAuth     *accel.FeedAuthority
+	accelEdgePool     *accel.EdgePool
+	accelClient       *accel.Client
+	downloadDir       string
+	activeDownloadDir string
+	stateDir          string
+	proxyURL          string
+	relayURL          string
+	relayToken        string
+	accelEnabled      bool
+	accelURL          string
+	accelToken        string
+	accelPublishMeta  bool
+	accelPublishCont  bool
+	accelFeedEnabled  bool
+	accelFeedPubKey   string
+	listenPort        int
+	activeListenPort  int
+	maxUploadKB       int
+	hasIPv6           bool
 
-	btTasks   map[string]*btTaskEntry
-	httpTasks map[string]*HTTPTask
-	httpPrev  map[string]int64
+	btTasks      map[string]*btTaskEntry
+	httpTasks    map[string]*HTTPTask
+	httpPrev     map[string]int64
+	indexedTasks map[string]bool
+	hashSem      chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -147,13 +198,20 @@ func NewEngine(downloadDir, stateDir string, maxUploadKB int) (*Engine, error) {
 		listenPort:  51413,
 		maxUploadKB: maxUploadKB,
 		hasIPv6:     HasGlobalIPv6(),
-		btTasks:     make(map[string]*btTaskEntry),
-		httpTasks:   make(map[string]*HTTPTask),
-		httpPrev:    make(map[string]int64),
-		ctx:         ctx,
-		cancel:      cancel,
+		btTasks:      make(map[string]*btTaskEntry),
+		httpTasks:    make(map[string]*HTTPTask),
+		httpPrev:     make(map[string]int64),
+		indexedTasks: make(map[string]bool),
+		hashSem:      make(chan struct{}, 1),
+		ctx:          ctx,
+		cancel:       cancel,
 	}
 	e.loadSettings()
+	if err := os.MkdirAll(e.downloadDir, 0o755); err != nil {
+		cancel()
+		return nil, fmt.Errorf("create configured download dir: %w", err)
+	}
+	e.activeDownloadDir = e.downloadDir
 
 	metaCache, err := NewMetadataCache(stateDir)
 	if err != nil {
@@ -161,6 +219,29 @@ func NewEngine(downloadDir, stateDir string, maxUploadKB int) (*Engine, error) {
 		return nil, fmt.Errorf("init metadata cache: %w", err)
 	}
 	e.metaCache = metaCache
+
+	accelMetaStore, err := accel.NewMetadataStore(stateDir)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("init accel metadata store: %w", err)
+	}
+	e.accelMetaStore = accelMetaStore
+
+	accelContentStore, err := accel.NewContentStore(stateDir)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("init accel content store: %w", err)
+	}
+	e.accelContentStore = accelContentStore
+
+	accelFeedAuth, err := accel.NewFeedAuthority(stateDir)
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("init accel feed authority: %w", err)
+	}
+	e.accelFeedAuth = accelFeedAuth
+	e.accelEdgePool = accel.NewEdgePool()
+	e.syncAccelClientLocked()
 
 	buildCfg := func(port int) *torrent.ClientConfig {
 		cfg := torrent.NewDefaultClientConfig()
@@ -206,6 +287,7 @@ func NewEngine(downloadDir, stateDir string, maxUploadKB int) (*Engine, error) {
 		return nil, fmt.Errorf("init torrent client: %w", err)
 	}
 	e.client = client
+	e.activeListenPort = e.listenPort
 
 	e.logEvent("ENGINE_START listenPort=%d configuredPort=%d maxUploadKB=%d hasIPv6=%v proxy=%q downloadDir=%q",
 		client.LocalPort(), e.listenPort, e.maxUploadKB, e.hasIPv6, e.proxyURL, e.downloadDir)
@@ -214,15 +296,18 @@ func NewEngine(downloadDir, stateDir string, maxUploadKB int) (*Engine, error) {
 	}
 
 	e.trackerPool.RefreshAsync(ctx, func(tiers [][]string) {
-		e.mu.RLock()
+		var urls []string
+		for _, tier := range tiers {
+			urls = append(urls, tier...)
+		}
+		e.mu.Lock()
 		for _, entry := range e.btTasks {
 			if entry.torrent != nil {
-				entry.torrent.AddTrackers(tiers)
-				entry.trackerCount = len(tiers)
+				e.addTrackersLocked(entry, urls, "tracker-pool", 0)
 			}
 		}
-		e.mu.RUnlock()
-		e.logEvent("TRACKER_POOL_REFRESHED count=%d", len(tiers))
+		e.mu.Unlock()
+		e.logEvent("TRACKER_POOL_REFRESHED count=%d", len(urls))
 	})
 	e.restoreTasks()
 	go e.speedSamplerLoop()
@@ -291,15 +376,53 @@ func (e *Engine) GetSettings() Settings {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return Settings{
-		ProxyURL:    e.proxyURL,
-		DownloadDir: e.downloadDir,
-		ListenPort:  e.listenPort,
-		RelayURL:    e.relayURL,
-		RelayToken:  e.relayToken,
+		ProxyURL:             e.proxyURL,
+		DownloadDir:          e.downloadDir,
+		ListenPort:           e.listenPort,
+		RelayURL:             e.relayURL,
+		RelayToken:           e.relayToken,
+		AccelEnabled:         e.accelEnabled,
+		AccelURL:             e.accelURL,
+		AccelToken:           e.accelToken,
+		AccelPublishMetadata: e.accelPublishMeta,
+		AccelPublishContent:  e.accelPublishCont,
+		AccelFeedEnabled:     e.accelFeedEnabled,
+		AccelFeedPubKey:      e.accelFeedPubKey,
 	}
 }
 
-func (e *Engine) UpdateSettings(s Settings) error {
+func (e *Engine) syncAccelClientLocked() {
+	if e.accelEnabled && e.accelURL != "" {
+		c := accel.NewClient(e.accelURL, e.accelToken, 3*time.Second)
+		e.accelClient = c
+		if e.metaCache != nil {
+			e.metaCache.SetNamedProvider("registry", c)
+		}
+	} else {
+		e.accelClient = nil
+		if e.metaCache != nil {
+			e.metaCache.SetNamedProvider("registry", nil)
+		}
+	}
+}
+
+func (e *Engine) AccelMetadataStore() *accel.MetadataStore {
+	return e.accelMetaStore
+}
+
+func (e *Engine) AccelContentStore() *accel.ContentStore {
+	return e.accelContentStore
+}
+
+func (e *Engine) AccelFeedAuthority() *accel.FeedAuthority {
+	return e.accelFeedAuth
+}
+
+func (e *Engine) AccelEdgePool() *accel.EdgePool {
+	return e.accelEdgePool
+}
+
+func (e *Engine) UpdateSettings(s Settings) (SettingsUpdateResult, error) {
 	p := strings.TrimSpace(s.ProxyURL)
 	if p != "" {
 		check := p
@@ -307,7 +430,7 @@ func (e *Engine) UpdateSettings(s Settings) error {
 			check = "http://" + check
 		}
 		if _, err := url.Parse(check); err != nil {
-			return fmt.Errorf("invalid proxy URL: %w", err)
+			return SettingsUpdateResult{}, fmt.Errorf("invalid proxy URL: %w", err)
 		}
 		p = check
 	}
@@ -317,18 +440,48 @@ func (e *Engine) UpdateSettings(s Settings) error {
 			rURL = "http://" + rURL
 		}
 		if _, err := url.Parse(rURL); err != nil {
-			return fmt.Errorf("invalid relay URL: %w", err)
+			return SettingsUpdateResult{}, fmt.Errorf("invalid relay URL: %w", err)
+		}
+	}
+	aURL := strings.TrimRight(strings.TrimSpace(s.AccelURL), "/")
+	if aURL != "" {
+		if !strings.Contains(aURL, "://") {
+			aURL = "http://" + aURL
+		}
+		if _, err := url.Parse(aURL); err != nil {
+			return SettingsUpdateResult{}, fmt.Errorf("invalid accel URL: %w", err)
 		}
 	}
 	if s.ListenPort < 0 || s.ListenPort > 65535 {
-		return fmt.Errorf("invalid listenPort: %d", s.ListenPort)
+		return SettingsUpdateResult{}, fmt.Errorf("invalid listenPort: %d", s.ListenPort)
 	}
+	newDir := strings.TrimSpace(s.DownloadDir)
+	if newDir != "" {
+		cleanedDir := filepath.Clean(newDir)
+		if err := os.MkdirAll(cleanedDir, 0o755); err != nil {
+			return SettingsUpdateResult{}, fmt.Errorf("invalid downloadDir: %w", err)
+		}
+		newDir = cleanedDir
+	}
+
 	e.mu.Lock()
 	e.proxyURL = p
 	e.relayURL = rURL
 	e.relayToken = strings.TrimSpace(s.RelayToken)
+	e.accelEnabled = s.AccelEnabled
+	e.accelURL = aURL
+	e.accelToken = strings.TrimSpace(s.AccelToken)
+	e.accelPublishMeta = s.AccelPublishMetadata
+	e.accelPublishCont = s.AccelPublishContent
+	e.accelFeedEnabled = s.AccelFeedEnabled
+	e.accelFeedPubKey = strings.TrimSpace(s.AccelFeedPubKey)
+	e.syncAccelClientLocked()
+
 	if s.ListenPort >= 0 {
 		e.listenPort = s.ListenPort
+	}
+	if newDir != "" {
+		e.downloadDir = newDir
 	}
 	if p != "" {
 		_ = os.Setenv("HTTP_PROXY", p)
@@ -337,9 +490,35 @@ func (e *Engine) UpdateSettings(s Settings) error {
 		_ = os.Unsetenv("HTTP_PROXY")
 		_ = os.Unsetenv("HTTPS_PROXY")
 	}
+
+	var restartFields []string
+	if e.listenPort != e.activeListenPort {
+		restartFields = append(restartFields, "listenPort")
+	}
+	if e.activeDownloadDir != "" && e.downloadDir != e.activeDownloadDir {
+		restartFields = append(restartFields, "downloadDir")
+	}
+	cur := Settings{
+		ProxyURL:             e.proxyURL,
+		DownloadDir:          e.downloadDir,
+		ListenPort:           e.listenPort,
+		RelayURL:             e.relayURL,
+		RelayToken:           e.relayToken,
+		AccelEnabled:         e.accelEnabled,
+		AccelURL:             e.accelURL,
+		AccelToken:           e.accelToken,
+		AccelPublishMetadata: e.accelPublishMeta,
+		AccelPublishContent:  e.accelPublishCont,
+		AccelFeedEnabled:     e.accelFeedEnabled,
+		AccelFeedPubKey:      e.accelFeedPubKey,
+	}
 	e.mu.Unlock()
 	e.saveSettings()
-	return nil
+	return SettingsUpdateResult{
+		Settings:        cur,
+		RequiresRestart: len(restartFields) > 0,
+		RestartFields:   restartFields,
+	}, nil
 }
 
 func (e *Engine) settingsFile() string {
@@ -363,8 +542,18 @@ func (e *Engine) loadSettings() {
 	if s.ListenPort > 0 && s.ListenPort <= 65535 {
 		e.listenPort = s.ListenPort
 	}
+	if strings.TrimSpace(s.DownloadDir) != "" {
+		e.downloadDir = filepath.Clean(strings.TrimSpace(s.DownloadDir))
+	}
 	e.relayURL = strings.TrimRight(strings.TrimSpace(s.RelayURL), "/")
 	e.relayToken = strings.TrimSpace(s.RelayToken)
+	e.accelEnabled = s.AccelEnabled
+	e.accelURL = strings.TrimRight(strings.TrimSpace(s.AccelURL), "/")
+	e.accelToken = strings.TrimSpace(s.AccelToken)
+	e.accelPublishMeta = s.AccelPublishMetadata
+	e.accelPublishCont = s.AccelPublishContent
+	e.accelFeedEnabled = s.AccelFeedEnabled
+	e.accelFeedPubKey = strings.TrimSpace(s.AccelFeedPubKey)
 }
 
 // HasGlobalIPv6 checks whether this host has a globally routable unicast IPv6 address.
@@ -406,10 +595,14 @@ func (e *Engine) saveSettings() {
 func (e *Engine) Close() {
 	e.cancel()
 	e.mu.Lock()
+	hts := make([]*HTTPTask, 0, len(e.httpTasks))
 	for _, ht := range e.httpTasks {
-		ht.Pause()
+		hts = append(hts, ht)
 	}
 	e.mu.Unlock()
+	for _, ht := range hts {
+		ht.Pause()
+	}
 	e.saveTasks()
 	if e.client != nil {
 		e.client.Close()
@@ -420,6 +613,12 @@ func (e *Engine) DownloadDir() string {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.downloadDir
+}
+
+func (e *Engine) AddMetadataProvider(p MetadataProvider) {
+	if e.metaCache != nil {
+		e.metaCache.AddProvider(p)
+	}
 }
 
 func (e *Engine) speedSamplerLoop() {
@@ -467,6 +666,15 @@ func (e *Engine) sampleSpeeds() {
 		}
 		entry.downSpeed = sumDown / int64(len(entry.downWindow))
 		entry.upSpeed = sumUp / int64(len(entry.upWindow))
+
+		// OCP-02: if content publishing is explicitly enabled, schedule bounded background indexing
+		// once a BT task reaches 100% completion.
+		if e.accelPublishCont && !entry.paused && entry.torrent.Info() != nil &&
+			entry.torrent.Length() > 0 && entry.torrent.BytesCompleted() >= entry.torrent.Length() &&
+			!e.indexedTasks[entry.id] {
+			e.indexedTasks[entry.id] = true
+			go e.indexCompletedTorrent(entry.id)
+		}
 	}
 
 	for id, ht := range e.httpTasks {
@@ -487,7 +695,106 @@ func (e *Engine) sampleSpeeds() {
 	}
 }
 
+func (e *Engine) addWebSeedsLocked(entry *btTaskEntry, urls []string, provider string, expiresAt int64) int {
+	if entry.webSeedSet == nil {
+		entry.webSeedSet = make(map[string]struct{})
+	}
+	now := time.Now().Unix()
+	if expiresAt > 0 && now >= expiresAt {
+		return 0
+	}
+	cleaned := cleanURLs(urls)
+	var toAdd []string
+	for _, u := range cleaned {
+		if _, exists := entry.webSeedSet[u]; exists {
+			continue
+		}
+		entry.webSeedSet[u] = struct{}{}
+		entry.webSeeds = append(entry.webSeeds, u)
+		entry.sources = append(entry.sources, DynamicSource{
+			Kind:      "webseed",
+			URL:       u,
+			Provider:  provider,
+			AddedAt:   now,
+			ExpiresAt: expiresAt,
+		})
+		toAdd = append(toAdd, u)
+	}
+	if len(toAdd) > 0 && entry.torrent != nil {
+		entry.torrent.AddWebSeeds(toAdd)
+	}
+	return len(toAdd)
+}
+
+func (e *Engine) addTrackersLocked(entry *btTaskEntry, urls []string, provider string, expiresAt int64) int {
+	if entry.trackerSet == nil {
+		entry.trackerSet = make(map[string]struct{})
+	}
+	now := time.Now().Unix()
+	if expiresAt > 0 && now >= expiresAt {
+		return 0
+	}
+	var newTiers [][]string
+	for _, u := range urls {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		if _, exists := entry.trackerSet[u]; exists {
+			continue
+		}
+		entry.trackerSet[u] = struct{}{}
+		newTiers = append(newTiers, []string{u})
+		if provider != "tracker-pool" {
+			entry.sources = append(entry.sources, DynamicSource{
+				Kind:      "tracker",
+				URL:       u,
+				Provider:  provider,
+				AddedAt:   now,
+				ExpiresAt: expiresAt,
+			})
+		}
+	}
+	if len(newTiers) > 0 && entry.torrent != nil {
+		entry.torrent.AddTrackers(newTiers)
+	}
+	entry.trackerCount = len(entry.trackerSet)
+	return len(newTiers)
+}
+
+// InjectDynamicSources injects deduplicated, non-expired dynamic sources (webseed/tracker) into a BT task.
+func (e *Engine) InjectDynamicSources(taskID string, sources []DynamicSource) (int, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	entry, ok := e.btTasks[taskID]
+	if !ok {
+		return 0, fmt.Errorf("BT task not found")
+	}
+	now := time.Now().Unix()
+	added := 0
+	for _, src := range sources {
+		if src.ExpiresAt > 0 && now >= src.ExpiresAt {
+			continue
+		}
+		provider := strings.TrimSpace(src.Provider)
+		if provider == "" {
+			provider = "dynamic"
+		}
+		switch strings.ToLower(strings.TrimSpace(src.Kind)) {
+		case "webseed", "edge", "http-mirror":
+			added += e.addWebSeedsLocked(entry, []string{src.URL}, provider, src.ExpiresAt)
+		case "tracker":
+			added += e.addTrackersLocked(entry, []string{src.URL}, provider, src.ExpiresAt)
+		}
+	}
+	return added, nil
+}
+
 func (e *Engine) AddMagnet(ctx context.Context, magnetURI string, webSeeds []string) (*TaskSnapshot, error) {
+	return e.addMagnetWithSelection(ctx, magnetURI, webSeeds, nil)
+}
+
+func (e *Engine) addMagnetWithSelection(ctx context.Context, magnetURI string, webSeeds []string, selectedFiles map[int]bool) (*TaskSnapshot, error) {
 	magnetURI = strings.TrimSpace(magnetURI)
 	infoHash, magnetTrackers, displayName, err := ParseMagnetInfoHash(magnetURI)
 	if err != nil {
@@ -503,13 +810,16 @@ func (e *Engine) AddMagnet(ctx context.Context, magnetURI string, webSeeds []str
 	}
 	e.mu.RUnlock()
 
-	// Fast path: check local + public .torrent metadata cache before falling back to DHT.
+	// Fast synchronous path: check local disk .torrent cache (<1ms).
+	// On local miss, start magnet/DHT immediately and race remote metadata providers in the background
+	// so task creation and DHT are never blocked by slow/hanging mirrors (CORE-04).
 	var t *torrent.Torrent
 	metaSource := "dht-peer"
-	if mi, src, cacheErr := e.metaCache.LookupPublicCache(ctx, infoHash); cacheErr == nil && mi != nil {
+	needRemoteRace := false
+	if mi, localErr := e.metaCache.LoadLocal(infoHash); localErr == nil && mi != nil {
 		if added, addErr := e.client.AddTorrent(mi); addErr == nil {
 			t = added
-			metaSource = src
+			metaSource = "local-cache"
 		}
 	}
 
@@ -519,21 +829,12 @@ func (e *Engine) AddMagnet(ctx context.Context, magnetURI string, webSeeds []str
 			return nil, fmt.Errorf("add magnet: %w", addErr)
 		}
 		t = added
+		needRemoteRace = true
 	}
 
-	// Merge original magnet trackers + curated public tracker pool
-	var allTiers [][]string
-	for _, tr := range magnetTrackers {
-		if strings.TrimSpace(tr) != "" {
-			allTiers = append(allTiers, []string{strings.TrimSpace(tr)})
-		}
-	}
-	allTiers = append(allTiers, e.trackerPool.Tiers()...)
-	t.AddTrackers(allTiers)
-
-	cleanedSeeds := cleanURLs(webSeeds)
-	if len(cleanedSeeds) > 0 {
-		t.AddWebSeeds(cleanedSeeds)
+	selMap := make(map[int]bool)
+	for k, v := range selectedFiles {
+		selMap[k] = v
 	}
 
 	entry := &btTaskEntry{
@@ -543,20 +844,72 @@ func (e *Engine) AddMagnet(ctx context.Context, magnetURI string, webSeeds []str
 		displayName:    displayName,
 		metadataSource: metaSource,
 		torrent:        t,
-		webSeeds:       cleanedSeeds,
-		trackerCount:   len(allTiers),
+		webSeedSet:     make(map[string]struct{}),
+		trackerSet:     make(map[string]struct{}),
 		createdAt:      time.Now(),
-		selectedFiles:  make(map[int]bool),
+		selectedFiles:  selMap,
 	}
 
 	e.mu.Lock()
+	e.addTrackersLocked(entry, magnetTrackers, "magnet", 0)
+	e.addTrackersLocked(entry, e.trackerPool.List(), "tracker-pool", 0)
+	e.addWebSeedsLocked(entry, webSeeds, "manual", 0)
 	e.btTasks[infoHash] = entry
 	snap := e.buildBTSnapshotLocked(entry)
 	e.mu.Unlock()
 	e.saveTasks()
 
+	if needRemoteRace {
+		go e.raceRemoteMetadata(entry)
+	}
 	go e.onTorrentReady(entry)
 	return &snap, nil
+}
+
+func (e *Engine) raceRemoteMetadata(entry *btTaskEntry) {
+	if entry.torrent == nil || entry.torrent.Info() != nil {
+		return
+	}
+	raceCtx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+
+	// Cancel remote provider lookups as soon as DHT/peer resolves metadata.
+	go func() {
+		select {
+		case <-entry.torrent.GotInfo():
+			cancel()
+		case <-raceCtx.Done():
+		}
+	}()
+
+	start := time.Now()
+	mi, src, err := e.metaCache.LookupRemote(raceCtx, entry.id)
+	if err != nil || mi == nil {
+		return
+	}
+
+	e.mu.Lock()
+	cur, exists := e.btTasks[entry.id]
+	if !exists || cur != entry {
+		e.mu.Unlock()
+		return
+	}
+	if entry.torrent.Info() != nil {
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+
+	// Merge resolved MetaInfo into the already-running magnet torrent (unblocks GotInfo).
+	if _, addErr := e.client.AddTorrent(mi); addErr == nil {
+		e.mu.Lock()
+		if cur, ok := e.btTasks[entry.id]; ok && cur == entry {
+			entry.metadataSource = src
+		}
+		e.mu.Unlock()
+		e.logEvent("METADATA_HIT id=%s provider=%s elapsed=%s",
+			entry.id[:minInt(12, len(entry.id))], src, time.Since(start).Round(time.Millisecond))
+	}
 }
 
 func (e *Engine) AddTorrentBytes(data []byte, webSeeds []string) (*TaskSnapshot, error) {
@@ -579,13 +932,6 @@ func (e *Engine) AddTorrentBytes(data []byte, webSeeds []string) (*TaskSnapshot,
 	if err != nil {
 		return nil, fmt.Errorf("add torrent: %w", err)
 	}
-	tiers := e.trackerPool.Tiers()
-	t.AddTrackers(tiers)
-
-	cleanedSeeds := cleanURLs(webSeeds)
-	if len(cleanedSeeds) > 0 {
-		t.AddWebSeeds(cleanedSeeds)
-	}
 
 	entry := &btTaskEntry{
 		id:             infoHash,
@@ -593,13 +939,15 @@ func (e *Engine) AddTorrentBytes(data []byte, webSeeds []string) (*TaskSnapshot,
 		uri:            "magnet:?xt=urn:btih:" + infoHash,
 		metadataSource: "torrent-file",
 		torrent:        t,
-		webSeeds:       cleanedSeeds,
-		trackerCount:   len(tiers),
+		webSeedSet:     make(map[string]struct{}),
+		trackerSet:     make(map[string]struct{}),
 		createdAt:      time.Now(),
 		selectedFiles:  make(map[int]bool),
 	}
 
 	e.mu.Lock()
+	e.addTrackersLocked(entry, e.trackerPool.List(), "tracker-pool", 0)
+	e.addWebSeedsLocked(entry, webSeeds, "manual", 0)
 	e.btTasks[infoHash] = entry
 	snap := e.buildBTSnapshotLocked(entry)
 	e.mu.Unlock()
@@ -622,25 +970,226 @@ func (e *Engine) onTorrentReady(entry *btTaskEntry) {
 
 	e.mu.Lock()
 	if !entry.paused {
-		entry.torrent.DownloadAll()
-		for i, f := range entry.torrent.Files() {
-			entry.selectedFiles[i] = true
-			if IsPlayableMedia(f.DisplayPath()) {
-				BoostMediaHeaderAndFooter(entry.torrent, f)
+		files := entry.torrent.Files()
+		hasSavedSelection := len(entry.selectedFiles) > 0
+		if !hasSavedSelection {
+			entry.torrent.DownloadAll()
+		}
+		for i, f := range files {
+			selected := true
+			if hasSavedSelection {
+				if sel, ok := entry.selectedFiles[i]; ok {
+					selected = sel
+				}
+			}
+			entry.selectedFiles[i] = selected
+			if selected {
+				if hasSavedSelection {
+					f.Download()
+				}
+				if IsPlayableMedia(f.DisplayPath()) {
+					BoostMediaHeaderAndFooter(entry.torrent, f)
+				}
+			} else {
+				f.SetPriority(torrent.PiecePriorityNone)
 			}
 		}
 	}
+	accelClient := e.accelClient
+	publishMeta := e.accelEnabled && e.accelPublishMeta
+	lookupIndex := e.accelEnabled && accelClient != nil
+	feedEnabled := e.accelEnabled && e.accelFeedEnabled && accelClient != nil
+	feedPubKeyB64 := e.accelFeedPubKey
 	e.mu.Unlock()
+
+	// OCP-01: optionally publish resolved .torrent metadata to Control Plane (async, non-fatal)
+	if publishMeta && accelClient != nil {
+		miCopy := mi
+		taskID := entry.id
+		go func() {
+			if err := accelClient.PublishMetadata(e.ctx, taskID, &miCopy); err != nil {
+				e.logEvent("ACCEL_META_PUBLISH_ERR id=%s err=%v", taskID[:minInt(12, len(taskID))], err)
+			} else {
+				e.logEvent("ACCEL_META_PUBLISHED id=%s", taskID[:minInt(12, len(taskID))])
+			}
+		}()
+	}
+
+	// OCP-02: optionally query Content Index for WebSeed/Edge sources and inject them
+	if lookupIndex {
+		taskID := entry.id
+		go func() {
+			manifest, err := accelClient.LookupByInfoHash(e.ctx, taskID)
+			if err != nil || manifest == nil || len(manifest.Sources) == 0 {
+				return
+			}
+			const maxInjected = 8
+			var dyn []DynamicSource
+			for _, src := range manifest.Sources {
+				if len(dyn) >= maxInjected {
+					break
+				}
+				kind := src.Kind
+				if kind == "" || kind == "seedbox" {
+					kind = "webseed"
+				}
+				dyn = append(dyn, DynamicSource{
+					Kind:      kind,
+					URL:       src.URL,
+					Provider:  "registry",
+					ExpiresAt: src.ExpiresAt,
+				})
+			}
+			if n, injErr := e.InjectDynamicSources(taskID, dyn); injErr == nil && n > 0 {
+				e.logEvent("ACCEL_SOURCES_INJECTED id=%s count=%d", taskID[:minInt(12, len(taskID))], n)
+			}
+		}()
+	}
+
+	// OCP-03: optionally pull a signed ResourceFeed and inject verified resources
+	if feedEnabled {
+		taskID := entry.id
+		go func() {
+			var pubKey ed25519.PublicKey
+			var err error
+			if feedPubKeyB64 != "" {
+				pubKey, err = accel.ParsePublicKeyBase64(feedPubKeyB64)
+			} else {
+				pubKey, err = accelClient.FetchPublicKey(e.ctx)
+			}
+			if err != nil {
+				e.logEvent("ACCEL_FEED_PUBKEY_ERR id=%s err=%v", taskID[:minInt(12, len(taskID))], err)
+				return
+			}
+			entToken, _, _ := accelClient.RefreshEntitlement(e.ctx, "downloader-client")
+			e.mu.RLock()
+			var lastSeq uint64
+			if cur, ok := e.btTasks[taskID]; ok {
+				lastSeq = cur.lastFeedSeq
+			}
+			e.mu.RUnlock()
+
+			feed, err := accelClient.FetchFeed(e.ctx, "btih:"+taskID, entToken, pubKey, lastSeq)
+			if err != nil {
+				e.logEvent("ACCEL_FEED_ERR id=%s err=%v", taskID[:minInt(12, len(taskID))], err)
+				return
+			}
+			if n, applyErr := e.ApplyVerifiedFeed(taskID, feed, pubKey); applyErr == nil && n > 0 {
+				e.logEvent("ACCEL_FEED_APPLIED id=%s seq=%d count=%d", taskID[:minInt(12, len(taskID))], feed.Sequence, n)
+			}
+		}()
+	}
+}
+
+// ApplyVerifiedFeed verifies a ResourceFeed's Ed25519 signature, TTL, and monotonic sequence,
+// then injects deduplicated resources into the target BT task.
+func (e *Engine) ApplyVerifiedFeed(taskID string, feed *accel.ResourceFeed, pubKey ed25519.PublicKey) (int, error) {
+	now := time.Now().Unix()
+	e.mu.Lock()
+	entry, ok := e.btTasks[taskID]
+	if !ok {
+		e.mu.Unlock()
+		return 0, fmt.Errorf("BT task not found")
+	}
+	if err := accel.VerifyFeed(feed, pubKey, now, entry.lastFeedSeq); err != nil {
+		e.mu.Unlock()
+		return 0, err
+	}
+	entry.lastFeedSeq = feed.Sequence
+	e.mu.Unlock()
+
+	var dyn []DynamicSource
+	for _, res := range feed.Resources {
+		exp := feed.ExpiresAt
+		if res.TTL > 0 {
+			exp = now + res.TTL
+		}
+		dyn = append(dyn, DynamicSource{
+			Kind:      res.Kind,
+			URL:       res.URL,
+			Provider:  "feed",
+			ExpiresAt: exp,
+		})
+	}
+	return e.InjectDynamicSources(taskID, dyn)
+}
+
+func (e *Engine) indexCompletedTorrent(taskID string) {
+	if e.hashSem != nil {
+		select {
+		case e.hashSem <- struct{}{}:
+			defer func() { <-e.hashSem }()
+		case <-e.ctx.Done():
+			return
+		}
+	}
+
+	e.mu.RLock()
+	entry, ok := e.btTasks[taskID]
+	if !ok || entry.torrent == nil || entry.torrent.Info() == nil {
+		e.mu.RUnlock()
+		return
+	}
+	t := entry.torrent
+	downloadDir := e.downloadDir
+	localStore := e.accelContentStore
+	remoteClient := e.accelClient
+	e.mu.RUnlock()
+
+	files := t.Files()
+	manifest := accel.ContentManifest{
+		InfoHash:  taskID,
+		Name:      t.Name(),
+		CreatedAt: time.Now().Unix(),
+		Files:     make([]accel.ContentFileEntry, 0, len(files)),
+	}
+
+	for _, f := range files {
+		fullPath := filepath.Join(downloadDir, f.Path())
+		hr, err := accel.ComputeFileHash(e.ctx, fullPath, false)
+		if err != nil {
+			e.logEvent("ACCEL_HASH_ERR id=%s file=%q err=%v", taskID[:minInt(12, len(taskID))], f.DisplayPath(), err)
+			return
+		}
+		manifest.Files = append(manifest.Files, accel.ContentFileEntry{
+			Path:   f.DisplayPath(),
+			Length: hr.Length,
+			SHA256: hr.SHA256,
+		})
+		if localStore != nil {
+			_ = localStore.RegisterLocalFile(hr.SHA256, fullPath, hr.Length)
+		}
+	}
+
+	if localStore != nil {
+		_ = localStore.Announce(manifest)
+	}
+	if remoteClient != nil {
+		if err := remoteClient.AnnounceContent(e.ctx, manifest); err != nil {
+			e.logEvent("ACCEL_INDEX_ANNOUNCE_ERR id=%s err=%v", taskID[:minInt(12, len(taskID))], err)
+		} else {
+			e.logEvent("ACCEL_INDEX_ANNOUNCED id=%s files=%d", taskID[:minInt(12, len(taskID))], len(manifest.Files))
+		}
+	}
 }
 
 func (e *Engine) AddHTTP(rawURL string) (*TaskSnapshot, error) {
 	id := randomID()
-	ht, err := NewHTTPTask(id, rawURL, e.DownloadDir())
-	if err != nil {
-		return nil, err
-	}
 
 	e.mu.Lock()
+	reserved := make(map[string]struct{}, len(e.httpTasks))
+	for _, existing := range e.httpTasks {
+		if existing.SavePath != "" {
+			reserved[existing.SavePath] = struct{}{}
+		}
+	}
+	downloadDir := e.downloadDir
+	stateDir := e.stateDir
+	ht, err := NewHTTPTaskWithState(id, rawURL, downloadDir, stateDir, reserved)
+	if err != nil {
+		e.mu.Unlock()
+		return nil, err
+	}
 	e.httpTasks[id] = ht
 	e.mu.Unlock()
 
@@ -659,25 +1208,25 @@ func (e *Engine) InjectWebSeeds(taskID string, urls []string) error {
 		return fmt.Errorf("no valid HTTP/HTTPS webseed URLs provided")
 	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	entry, ok := e.btTasks[taskID]
 	if !ok {
+		e.mu.Unlock()
 		return fmt.Errorf("BT task not found")
 	}
-	entry.torrent.AddWebSeeds(cleaned)
-	entry.webSeeds = append(entry.webSeeds, cleaned...)
+	e.addWebSeedsLocked(entry, cleaned, "manual", 0)
+	e.mu.Unlock()
+	e.saveTasks()
 	return nil
 }
 
 func (e *Engine) InjectTrackers(taskID string, urls []string) error {
-	var tiers [][]string
+	var valid []string
 	for _, u := range urls {
-		u = strings.TrimSpace(u)
-		if u != "" {
-			tiers = append(tiers, []string{u})
+		if u = strings.TrimSpace(u); u != "" {
+			valid = append(valid, u)
 		}
 	}
-	if len(tiers) == 0 {
+	if len(valid) == 0 {
 		return fmt.Errorf("no valid tracker URLs provided")
 	}
 	e.mu.Lock()
@@ -686,38 +1235,41 @@ func (e *Engine) InjectTrackers(taskID string, urls []string) error {
 	if !ok {
 		return fmt.Errorf("BT task not found")
 	}
-	entry.torrent.AddTrackers(tiers)
-	entry.trackerCount += len(tiers)
+	e.addTrackersLocked(entry, valid, "manual", 0)
 	return nil
 }
 
 // ReannounceTask re-injects the latest curated tracker pool into a BT task to force fresh peer discovery.
 func (e *Engine) ReannounceTask(taskID string) error {
 	tiers := e.trackerPool.Tiers()
+	urls := e.trackerPool.List()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	entry, ok := e.btTasks[taskID]
 	if !ok {
 		return fmt.Errorf("BT task not found")
 	}
+	// Force re-announce with full pool while keeping trackerSet/trackerCount deduplicated.
 	entry.torrent.AddTrackers(tiers)
-	entry.trackerCount = len(tiers)
-	e.logEvent("REANNOUNCE id=%s trackers=%d", taskID[:minInt(12, len(taskID))], len(tiers))
+	e.addTrackersLocked(entry, urls, "tracker-pool", 0)
+	e.logEvent("REANNOUNCE id=%s trackers=%d", taskID[:minInt(12, len(taskID))], entry.trackerCount)
 	return nil
 }
 
 func (e *Engine) SetFileSelected(taskID string, fileIdx int, selected bool) error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	entry, ok := e.btTasks[taskID]
 	if !ok {
+		e.mu.Unlock()
 		return fmt.Errorf("BT task not found")
 	}
 	if entry.torrent.Info() == nil {
+		e.mu.Unlock()
 		return fmt.Errorf("metadata not yet resolved")
 	}
 	files := entry.torrent.Files()
 	if fileIdx < 0 || fileIdx >= len(files) {
+		e.mu.Unlock()
 		return fmt.Errorf("invalid file index")
 	}
 	entry.selectedFiles[fileIdx] = selected
@@ -729,6 +1281,8 @@ func (e *Engine) SetFileSelected(taskID string, fileIdx int, selected bool) erro
 	} else {
 		files[fileIdx].SetPriority(torrent.PiecePriorityNone)
 	}
+	e.mu.Unlock()
+	e.saveTasks()
 	return nil
 }
 
@@ -782,13 +1336,33 @@ func (e *Engine) ResumeTask(taskID string) error {
 	return fmt.Errorf("task not found")
 }
 
+func removeEmptyParentDirs(baseDir, filePath string) {
+	absBase, err := filepath.Abs(baseDir)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(filePath)
+	for {
+		absDir, err := filepath.Abs(dir)
+		if err != nil || absDir == absBase || !isPathWithinDir(absBase, absDir) {
+			return
+		}
+		if err := os.Remove(absDir); err != nil {
+			// Directory not empty or cannot be removed
+			return
+		}
+		dir = filepath.Dir(absDir)
+	}
+}
+
 func (e *Engine) RemoveTask(taskID string, deleteFiles bool) error {
 	e.mu.Lock()
 	if entry, ok := e.btTasks[taskID]; ok {
 		var filesToDelete []string
+		downloadDir := e.downloadDir
 		if deleteFiles && entry.torrent.Info() != nil {
 			for _, f := range entry.torrent.Files() {
-				filesToDelete = append(filesToDelete, filepath.Join(e.downloadDir, f.Path()))
+				filesToDelete = append(filesToDelete, filepath.Join(downloadDir, f.Path()))
 			}
 		}
 		entry.torrent.Drop()
@@ -796,6 +1370,7 @@ func (e *Engine) RemoveTask(taskID string, deleteFiles bool) error {
 		e.mu.Unlock()
 		for _, p := range filesToDelete {
 			_ = os.Remove(p)
+			removeEmptyParentDirs(downloadDir, p)
 		}
 		e.saveTasks()
 		return nil
@@ -940,6 +1515,14 @@ func (e *Engine) ServeStream(w http.ResponseWriter, r *http.Request, taskID stri
 func (e *Engine) buildBTSnapshotLocked(entry *btTaskEntry) TaskSnapshot {
 	t := entry.torrent
 	st := t.Stats()
+	now := time.Now().Unix()
+	var activeSources []DynamicSource
+	for _, src := range entry.sources {
+		if src.ExpiresAt > 0 && now >= src.ExpiresAt {
+			continue
+		}
+		activeSources = append(activeSources, src)
+	}
 	snap := TaskSnapshot{
 		ID:               entry.id,
 		Kind:             entry.kind,
@@ -953,12 +1536,13 @@ func (e *Engine) buildBTSnapshotLocked(entry *btTaskEntry) TaskSnapshot {
 		ConnectedSeeders: st.ConnectedSeeders,
 		TrackerCount:     entry.trackerCount,
 		WebSeeds:         append([]string(nil), entry.webSeeds...),
+		Sources:          activeSources,
 		CreatedAt:        entry.createdAt.Unix(),
 	}
 
 	if t.Info() == nil {
 		if snap.Name == "" {
-			snap.Name = "magnet:" + entry.id[:12] + "..."
+			snap.Name = "magnet:" + entry.id[:minInt(12, len(entry.id))] + "..."
 		}
 		if entry.paused {
 			snap.Status = "paused"
@@ -1024,6 +1608,8 @@ func (e *Engine) buildHTTPSnapshotLocked(ht *HTTPTask) TaskSnapshot {
 	if ht.status == "downloading" && ht.speed > 0 && ht.totalSize > comp {
 		eta = (ht.totalSize - comp) / ht.speed
 	}
+	playable := ht.status != "missing" && IsPlayableMedia(ht.Name)
+	browserNative := ht.status != "missing" && IsBrowserNativeMedia(ht.Name)
 	return TaskSnapshot{
 		ID:             ht.ID,
 		Kind:           "http",
@@ -1047,8 +1633,8 @@ func (e *Engine) buildHTTPSnapshotLocked(ht *HTTPTask) TaskSnapshot {
 				CompletedBytes: comp,
 				Progress:       pct,
 				Selected:       true,
-				Playable:       IsPlayableMedia(ht.Name),
-				BrowserNative:  IsBrowserNativeMedia(ht.Name),
+				Playable:       playable,
+				BrowserNative:  browserNative,
 			},
 		},
 	}
@@ -1062,23 +1648,38 @@ func (e *Engine) saveTasks() {
 	e.mu.RLock()
 	var list []persistedTask
 	for _, entry := range e.btTasks {
+		var selCopy map[int]bool
+		if len(entry.selectedFiles) > 0 {
+			selCopy = make(map[int]bool, len(entry.selectedFiles))
+			for k, v := range entry.selectedFiles {
+				selCopy[k] = v
+			}
+		}
 		list = append(list, persistedTask{
-			ID:       entry.id,
-			Kind:     entry.kind,
-			URI:      entry.uri,
-			WebSeeds: entry.webSeeds,
-			Paused:   entry.paused,
+			ID:            entry.id,
+			Kind:          entry.kind,
+			URI:           entry.uri,
+			WebSeeds:      append([]string(nil), entry.webSeeds...),
+			Paused:        entry.paused,
+			SelectedFiles: selCopy,
 		})
 	}
 	for _, ht := range e.httpTasks {
 		ht.mu.RLock()
-		paused := ht.status == "paused"
+		st := ht.status
+		errMsg := ht.errMsg
+		total := ht.totalSize
 		ht.mu.RUnlock()
 		list = append(list, persistedTask{
-			ID:     ht.ID,
-			Kind:   "http",
-			URI:    ht.URL,
-			Paused: paused,
+			ID:        ht.ID,
+			Kind:      "http",
+			URI:       ht.URL,
+			Paused:    st == "paused",
+			Name:      ht.Name,
+			SavePath:  ht.SavePath,
+			TotalSize: total,
+			Status:    st,
+			Error:     errMsg,
 		})
 	}
 	e.mu.RUnlock()
@@ -1087,7 +1688,12 @@ func (e *Engine) saveTasks() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(e.stateFile(), data, 0o644)
+	p := e.stateFile()
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p)
 }
 
 func (e *Engine) restoreTasks() {
@@ -1097,11 +1703,12 @@ func (e *Engine) restoreTasks() {
 	}
 	var list []persistedTask
 	if err := json.Unmarshal(data, &list); err != nil {
+		e.logEvent("RESTORE_TASKS_PARSE_ERR err=%v", err)
 		return
 	}
 	for _, item := range list {
 		if item.Kind == "magnet" || item.Kind == "torrent" {
-			snap, addErr := e.AddMagnet(e.ctx, item.URI, item.WebSeeds)
+			snap, addErr := e.addMagnetWithSelection(e.ctx, item.URI, item.WebSeeds, item.SelectedFiles)
 			if addErr == nil && snap != nil && item.Paused {
 				_ = e.PauseTask(snap.ID)
 			}
@@ -1110,18 +1717,22 @@ func (e *Engine) restoreTasks() {
 			if id == "" {
 				id = randomID()
 			}
-			ht, err := NewHTTPTask(id, item.URI, e.DownloadDir())
+			status := item.Status
+			if status == "" {
+				if item.Paused {
+					status = "paused"
+				} else {
+					status = "downloading"
+				}
+			}
+			ht, err := RestoreHTTPTask(id, item.URI, item.Name, item.SavePath, e.DownloadDir(), e.stateDir, item.TotalSize, status, item.Error)
 			if err != nil {
 				continue
 			}
 			e.mu.Lock()
 			e.httpTasks[id] = ht
 			e.mu.Unlock()
-			if item.Paused {
-				ht.mu.Lock()
-				ht.status = "paused"
-				ht.mu.Unlock()
-			} else {
+			if status == "downloading" && !item.Paused {
 				ht.Start(e.ctx)
 			}
 		}

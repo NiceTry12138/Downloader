@@ -53,6 +53,7 @@ function statusLabel(st) {
     case "downloading": return { text: "下载中", cls: "badge-kind" };
     case "completed": return { text: "已完成", cls: "badge-ok" };
     case "paused": return { text: "已暂停", cls: "" };
+    case "missing": return { text: "文件缺失", cls: "badge-err" };
     case "error": return { text: "出错", cls: "badge-err" };
     default: return { text: st || "未知", cls: "" };
   }
@@ -61,7 +62,9 @@ function statusLabel(st) {
 function metaLabel(src) {
   switch (src) {
     case "local-cache": return "本地缓存秒开";
-    case "public-cache": return "云端缓存秒开";
+    case "public-cache":
+    case "public-mirror": return "云端镜像秒开";
+    case "registry": return "控制面缓存秒开";
     case "dht-peer": return "DHT/Peer 解析";
     case "torrent-file": return "种子文件";
     case "http-direct": return "多线程直连";
@@ -378,33 +381,58 @@ document.getElementById("btn-settings").addEventListener("click", async () => {
   try {
     const s = await apiFetch("/api/settings");
     document.getElementById("input-proxy-url").value = s.proxyUrl || "";
+    document.getElementById("input-download-dir").value = s.downloadDir || "";
     document.getElementById("input-listen-port").value = s.listenPort || 51413;
     document.getElementById("input-relay-url").value = s.relayUrl || "";
     document.getElementById("input-relay-token").value = s.relayToken || "";
+    document.getElementById("input-accel-enabled").checked = !!s.accelEnabled;
+    document.getElementById("input-accel-url").value = s.accelUrl || "";
+    document.getElementById("input-accel-token").value = s.accelToken || "";
+    document.getElementById("input-accel-pub-meta").checked = !!s.accelPublishMetadata;
+    document.getElementById("input-accel-pub-content").checked = !!s.accelPublishContent;
+    document.getElementById("input-accel-feed").checked = !!s.accelFeedEnabled;
   } catch (e) {}
   document.getElementById("modal-settings").classList.remove("hidden");
 });
 
 document.getElementById("btn-save-settings").addEventListener("click", async () => {
   const proxyUrl = document.getElementById("input-proxy-url").value.trim();
+  const downloadDir = document.getElementById("input-download-dir").value.trim();
   const listenPort = parseInt(document.getElementById("input-listen-port").value.trim() || "51413", 10);
   const relayUrl = document.getElementById("input-relay-url").value.trim();
   const relayToken = document.getElementById("input-relay-token").value.trim();
+  const accelEnabled = document.getElementById("input-accel-enabled").checked;
+  const accelUrl = document.getElementById("input-accel-url").value.trim();
+  const accelToken = document.getElementById("input-accel-token").value.trim();
+  const accelPublishMetadata = document.getElementById("input-accel-pub-meta").checked;
+  const accelPublishContent = document.getElementById("input-accel-pub-content").checked;
+  const accelFeedEnabled = document.getElementById("input-accel-feed").checked;
   const errEl = document.getElementById("settings-error");
   errEl.classList.add("hidden");
   try {
-    await apiFetch("/api/settings", {
+    const res = await apiFetch("/api/settings", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         proxyUrl,
+        downloadDir,
         listenPort: isNaN(listenPort) ? 51413 : listenPort,
         relayUrl,
         relayToken,
+        accelEnabled,
+        accelUrl,
+        accelToken,
+        accelPublishMetadata,
+        accelPublishContent,
+        accelFeedEnabled,
       }),
     });
     closeModal("modal-settings");
     poll();
+    if (res && res.requiresRestart) {
+      const fields = (res.restartFields || []).join("、");
+      alert(`设置已保存。以下修改将在重启应用后生效：${fields || "端口/目录"}`);
+    }
   } catch (err) {
     errEl.textContent = err.message;
     errEl.classList.remove("hidden");

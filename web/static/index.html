@@ -153,14 +153,39 @@
         <button class="icon-btn" data-close="modal-settings">✕</button>
       </div>
       <div class="modal-body">
-        <label class="field-label">HTTP / SOCKS5 代理地址（留空则直连或跟随环境变量）</label>
+        <label class="field-label">HTTP / SOCKS5 代理地址（立即生效，留空则直连或跟随环境变量）</label>
         <textarea id="input-proxy-url" rows="1" placeholder="http://127.0.0.1:7890"></textarea>
-        <label class="field-label">BT 固定监听端口（默认 51413，改后重启生效）</label>
+        <label class="field-label">默认下载目录（重启生效）</label>
+        <textarea id="input-download-dir" rows="1" placeholder="/Users/you/Downloads/Downloader"></textarea>
+        <label class="field-label">BT 固定监听端口（默认 51413，重启生效）</label>
         <textarea id="input-listen-port" rows="1" placeholder="51413"></textarea>
-        <label class="field-label">☁️ 云端中转服务器地址（Relay URL，例：http://你的公网IP:8787）</label>
+        <label class="field-label">☁️ 云端中转服务器地址（立即生效，例：http://你的公网IP:8787）</label>
         <textarea id="input-relay-url" rows="1" placeholder="http://1.2.3.4:8787"></textarea>
-        <label class="field-label">☁️ 云端中转访问密钥（Relay Token，对应服务端 -token 参数）</label>
+        <label class="field-label">☁️ 云端中转访问密钥（立即生效，对应服务端 -token 参数）</label>
         <textarea id="input-relay-token" rows="1" placeholder="mysecret123"></textarea>
+        <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;" />
+        <label class="field-label" style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+          <input id="input-accel-enabled" type="checkbox" />
+          <span>🚀 启用自建开放控制面加速（OCP 元数据池 + 内容索引 WebSeed，立即生效）</span>
+        </label>
+        <label class="field-label">控制面地址（Accel URL，可填你的 Relay 公网地址）</label>
+        <textarea id="input-accel-url" rows="1" placeholder="http://1.2.3.4:8787"></textarea>
+        <label class="field-label">控制面密钥（Accel Token）</label>
+        <textarea id="input-accel-token" rows="1" placeholder="mysecret123"></textarea>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:6px;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input id="input-accel-pub-meta" type="checkbox" />
+            <span>解析后自动发布元数据</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input id="input-accel-pub-content" type="checkbox" />
+            <span>完成后建立内容索引</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
+            <input id="input-accel-feed" type="checkbox" />
+            <span>启用签名资源 Feed 热注入</span>
+          </label>
+        </div>
         <div id="settings-error" class="error-banner hidden"></div>
       </div>
       <div class="modal-footer">

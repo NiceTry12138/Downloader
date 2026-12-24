@@ -3,18 +3,22 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/NiceTry12138/Downloader/internal/accel"
 	"github.com/NiceTry12138/Downloader/internal/engine"
 	"github.com/NiceTry12138/Downloader/web"
 )
@@ -64,7 +68,7 @@ func (s *Server) isAuthorized(r *http.Request) bool {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
@@ -91,6 +95,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/open-player", s.handleOpenExternalPlayer)
 	s.mux.HandleFunc("/api/relay/", s.handleRelayProxy)
 	s.mux.HandleFunc("/api/pull-from-relay", s.handlePullFromRelay)
+	s.mux.HandleFunc("/api/accel/metadata/", s.handleAccelMetadata)
+	s.mux.HandleFunc("/api/accel/index/announce", s.handleAccelIndexAnnounce)
+	s.mux.HandleFunc("/api/accel/index/lookup", s.handleAccelIndexLookup)
+	s.mux.HandleFunc("/api/accel/content/", s.handleAccelContent)
+	s.mux.HandleFunc("/api/accel/feed/pubkey", s.handleAccelFeedPubKey)
+	s.mux.HandleFunc("/api/accel/feed/", s.handleAccelFeed)
+	s.mux.HandleFunc("/api/accel/entitlement/refresh", s.handleAccelEntitlementRefresh)
+	s.mux.HandleFunc("/api/accel/entitlement/claims", s.handleAccelEntitlementClaims)
+	s.mux.HandleFunc("/api/accel/edges/register", s.handleAccelEdgeRegister)
+	s.mux.HandleFunc("/api/accel/edges", s.handleAccelEdgeList)
 	s.mux.HandleFunc("/stream/", s.handleStream)
 
 	staticFS, err := fs.Sub(web.StaticFiles, "static")
@@ -121,11 +135,12 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "invalid JSON body")
 			return
 		}
-		if err := s.eng.UpdateSettings(req); err != nil {
+		res, err := s.eng.UpdateSettings(req)
+		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, s.eng.GetSettings())
+		writeJSON(w, http.StatusOK, res)
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
@@ -449,6 +464,384 @@ func (s *Server) handlePullFromRelay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, snap)
+}
+
+func (s *Server) requestBaseURL(r *http.Request) string {
+	if r.Host != "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			scheme = "https"
+		}
+		return scheme + "://" + r.Host
+	}
+	return s.baseURL
+}
+
+// handleAccelMetadata implements OCP-01 Metadata Registry:
+//   GET  /api/accel/metadata/{infohash}        -> application/x-bittorrent
+//   HEAD /api/accel/metadata/{infohash}        -> 200 / 404
+//   GET  /api/accel/metadata/{infohash}/exists -> {"exists": bool}
+//   PUT  /api/accel/metadata/{infohash}        -> publish verified .torrent
+func (s *Server) handleAccelMetadata(w http.ResponseWriter, r *http.Request) {
+	store := s.eng.AccelMetadataStore()
+	if store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "metadata store unavailable")
+		return
+	}
+	trimmed := strings.TrimPrefix(r.URL.Path, "/api/accel/metadata/")
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeErr(w, http.StatusBadRequest, "missing infohash")
+		return
+	}
+	infoHash, err := accel.NormalizeInfoHash(parts[0])
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if len(parts) == 2 && parts[1] == "exists" && r.Method == http.MethodGet {
+		if store.Exists(infoHash) {
+			writeJSON(w, http.StatusOK, map[string]any{"exists": true, "infohash": infoHash})
+		} else {
+			writeJSON(w, http.StatusNotFound, map[string]any{"exists": false, "infohash": infoHash})
+		}
+		return
+	}
+
+	switch r.Method {
+	case http.MethodHead:
+		if store.Exists(infoHash) {
+			w.WriteHeader(http.StatusOK)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+	case http.MethodGet:
+		data, getErr := store.Get(infoHash)
+		if getErr != nil {
+			if errors.Is(getErr, accel.ErrMetadataNotFound) {
+				writeErr(w, http.StatusNotFound, "metadata not found")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, getErr.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-bittorrent")
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	case http.MethodPut:
+		raw, readErr := io.ReadAll(io.LimitReader(r.Body, accel.MaxMetadataBytes+1))
+		if readErr != nil {
+			writeErr(w, http.StatusBadRequest, "failed to read body")
+			return
+		}
+		if err := store.Put(infoHash, raw); err != nil {
+			code := http.StatusBadRequest
+			if errors.Is(err, accel.ErrMetadataTooLarge) {
+				code = http.StatusRequestEntityTooLarge
+			}
+			writeErr(w, code, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "infohash": infoHash})
+	default:
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+// handleAccelIndexAnnounce implements OCP-02 POST /api/accel/index/announce.
+func (s *Server) handleAccelIndexAnnounce(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	store := s.eng.AccelContentStore()
+	if store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "content store unavailable")
+		return
+	}
+	var m accel.ContentManifest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4*1024*1024)).Decode(&m); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON manifest")
+		return
+	}
+	if err := store.Announce(m); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "infohash": strings.ToLower(strings.TrimSpace(m.InfoHash))})
+}
+
+// handleAccelIndexLookup implements OCP-02 GET /api/accel/index/lookup?infohash=... or ?sha256=...&size=...
+func (s *Server) handleAccelIndexLookup(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	store := s.eng.AccelContentStore()
+	if store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "content store unavailable")
+		return
+	}
+	baseURL := s.requestBaseURL(r)
+	q := r.URL.Query()
+	if ih := strings.TrimSpace(q.Get("infohash")); ih != "" {
+		manifest, ok := store.LookupByInfoHash(ih, baseURL, s.authToken)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "manifest not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, manifest)
+		return
+	}
+	if sha := strings.TrimSpace(q.Get("sha256")); sha != "" {
+		var size int64
+		if szStr := strings.TrimSpace(q.Get("size")); szStr != "" {
+			size, _ = strconv.ParseInt(szStr, 10, 64)
+		}
+		sources, ok := store.LookupBySHA256(sha, size, baseURL, s.authToken)
+		if !ok {
+			writeErr(w, http.StatusNotFound, "no sources found for sha256")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"sha256": sha, "sources": sources})
+		return
+	}
+	writeErr(w, http.StatusBadRequest, "query parameter infohash or sha256 is required")
+}
+
+// handleAccelContent implements OCP-02 GET /api/accel/content/{sha256} with full HTTP Range / 206 support.
+func (s *Server) handleAccelContent(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	store := s.eng.AccelContentStore()
+	if store == nil {
+		writeErr(w, http.StatusServiceUnavailable, "content store unavailable")
+		return
+	}
+	sha := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/accel/content/"), "/")
+	localPath, _, ok := store.ResolveLocalFile(sha)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "content not available on this node")
+		return
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "content file unreadable")
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Accept-Ranges", "bytes")
+	http.ServeContent(w, r, filepath.Base(localPath), time.Time{}, f)
+}
+
+func (s *Server) handleAccelFeedPubKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	auth := s.eng.AccelFeedAuthority()
+	if auth == nil {
+		writeErr(w, http.StatusServiceUnavailable, "feed authority unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"publicKey": auth.PublicKeyBase64()})
+}
+
+func (s *Server) resolveEntitlementTier(r *http.Request) (string, *accel.EntitlementClaims) {
+	auth := s.eng.AccelFeedAuthority()
+	if auth == nil {
+		return "standard", nil
+	}
+	tok := strings.TrimSpace(r.Header.Get("X-Entitlement-Token"))
+	if tok == "" {
+		tok = strings.TrimSpace(r.URL.Query().Get("entitlement"))
+	}
+	if tok == "" {
+		return "standard", nil
+	}
+	claims, err := auth.VerifyEntitlement(tok, time.Now().Unix())
+	if err != nil || claims == nil {
+		return "standard", nil
+	}
+	return claims.Tier, claims
+}
+
+// handleAccelFeed implements OCP-03 GET /api/accel/feed/{taskKey} (JSON or SSE).
+func (s *Server) handleAccelFeed(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	auth := s.eng.AccelFeedAuthority()
+	if auth == nil {
+		writeErr(w, http.StatusServiceUnavailable, "feed authority unavailable")
+		return
+	}
+	taskKey := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/accel/feed/"), "/")
+	if taskKey == "" {
+		writeErr(w, http.StatusBadRequest, "missing taskKey")
+		return
+	}
+
+	tier, _ := s.resolveEntitlementTier(r)
+	allowPriority := tier == "priority"
+	baseURL := s.requestBaseURL(r)
+
+	var resources []accel.FeedResource
+	seenURL := make(map[string]struct{})
+	addRes := func(fr accel.FeedResource) {
+		if _, dup := seenURL[fr.URL]; dup || fr.URL == "" {
+			return
+		}
+		seenURL[fr.URL] = struct{}{}
+		resources = append(resources, fr)
+	}
+
+	infoHash := strings.TrimPrefix(strings.ToLower(taskKey), "btih:")
+	if cStore := s.eng.AccelContentStore(); cStore != nil {
+		if manifest, ok := cStore.LookupByInfoHash(infoHash, baseURL, s.authToken); ok {
+			// Include EdgePool nodes hosting this file (ordered by latency; priority nodes gated by entitlement)
+			if edgePool := s.eng.AccelEdgePool(); edgePool != nil && len(manifest.Files) == 1 {
+				sha := manifest.Files[0].SHA256
+				for idx, node := range edgePool.SelectNodesForContent(sha, allowPriority) {
+					u := node.BaseURL + "/api/accel/content/" + sha
+					if node.Token != "" {
+						u += "?token=" + url.QueryEscape(node.Token)
+					}
+					addRes(accel.FeedResource{
+						Kind:     "edge",
+						URL:      u,
+						TTL:      300,
+						Tier:     node.Tier,
+						Priority: 100 - idx,
+					})
+				}
+			}
+			for _, src := range manifest.Sources {
+				if src.Tier == "priority" && !allowPriority {
+					continue
+				}
+				kind := src.Kind
+				if kind == "" || kind == "seedbox" {
+					kind = "webseed"
+				}
+				addRes(accel.FeedResource{
+					Kind:     kind,
+					URL:      src.URL,
+					TTL:      300,
+					Tier:     src.Tier,
+					Priority: 50,
+				})
+			}
+		}
+	}
+
+	feed, err := auth.SignFeed(taskKey, tier, resources, 5*time.Minute)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.WriteHeader(http.StatusOK)
+		data, _ := json.Marshal(feed)
+		_, _ = fmt.Fprintf(w, "event: feed\ndata: %s\n\n", data)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, feed)
+}
+
+func (s *Server) handleAccelEntitlementRefresh(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	auth := s.eng.AccelFeedAuthority()
+	if auth == nil {
+		writeErr(w, http.StatusServiceUnavailable, "feed authority unavailable")
+		return
+	}
+	var req struct {
+		Sub string `json:"sub"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
+
+	// Server decides tier strictly based on server-side policy (authenticated callers get standard by default).
+	tier := "standard"
+	token, claims, err := auth.IssueEntitlement(strings.TrimSpace(req.Sub), tier, 15*time.Minute)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": token, "claims": claims})
+}
+
+func (s *Server) handleAccelEntitlementClaims(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	auth := s.eng.AccelFeedAuthority()
+	if auth == nil {
+		writeErr(w, http.StatusServiceUnavailable, "feed authority unavailable")
+		return
+	}
+	tok := strings.TrimSpace(r.Header.Get("X-Entitlement-Token"))
+	if tok == "" {
+		tok = strings.TrimSpace(r.URL.Query().Get("entitlement"))
+	}
+	claims, err := auth.VerifyEntitlement(tok, time.Now().Unix())
+	if err != nil {
+		writeErr(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, claims)
+}
+
+func (s *Server) handleAccelEdgeRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	pool := s.eng.AccelEdgePool()
+	if pool == nil {
+		writeErr(w, http.StatusServiceUnavailable, "edge pool unavailable")
+		return
+	}
+	var node accel.EdgeNode
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024)).Decode(&node); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON edge node")
+		return
+	}
+	if err := pool.Register(node); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": node.ID})
+}
+
+func (s *Server) handleAccelEdgeList(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	pool := s.eng.AccelEdgePool()
+	if pool == nil {
+		writeErr(w, http.StatusServiceUnavailable, "edge pool unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"nodes": pool.ListNodes()})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
