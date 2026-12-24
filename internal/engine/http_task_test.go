@@ -338,3 +338,49 @@ func TestHTTPSanitizeAndPathSafety(t *testing.T) {
 		t.Fatalf("expected dup (2).bin, got %q", filepath.Base(ht2.SavePath))
 	}
 }
+
+func TestHTTPTask416OversizedPartRestartsCleanly(t *testing.T) {
+	payload := makePayload(64 * 1024) // 64 KB
+	wantHash := sha256.Sum256(payload)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "shrink.bin", time.Unix(1, 0), bytes.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	ht, err := NewHTTPTask("shrink1", srv.URL+"/shrink.bin", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pre-write an oversized stale .part file (96 KB > 64 KB server file)
+	if err := os.WriteFile(ht.partPath(), makePayload(96*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ht.Start(context.Background())
+	waitHTTPTaskDone(t, ht)
+
+	got, err := os.ReadFile(ht.SavePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(payload) || sha256.Sum256(got) != wantHash {
+		t.Fatalf("oversized .part was not cleanly discarded: got len=%d want len=%d", len(got), len(payload))
+	}
+}
+
+func TestHTTPValidatorsMatchStrict(t *testing.T) {
+	if !validatorsMatch(`"v1"`, "Mon", `"v1"`, "Mon") {
+		t.Fatalf("identical validators should match")
+	}
+	if validatorsMatch(`"v1"`, "", "", "") {
+		t.Fatalf("missing current ETag when saved ETag exists must NOT match")
+	}
+	if validatorsMatch("", "", `"v1"`, "") {
+		t.Fatalf("missing saved ETag when current ETag exists must NOT match")
+	}
+	if validatorsMatch("", "Mon", "", "") {
+		t.Fatalf("missing current Last-Modified when saved exists must NOT match")
+	}
+}

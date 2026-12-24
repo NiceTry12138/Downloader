@@ -2,8 +2,11 @@ package accel
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -14,31 +17,86 @@ import (
 type EdgeNode struct {
 	ID            string   `json:"id"`
 	BaseURL       string   `json:"baseUrl"`
-	Token         string   `json:"token,omitempty"`
+	Token         string   `json:"token,omitempty"` // Private server-to-edge health token; never exposed to clients
 	ContentHashes []string `json:"contentHashes,omitempty"`
 	CapacityBytes int64    `json:"capacityBytes,omitempty"`
 	FreeBytes     int64    `json:"freeBytes,omitempty"`
 	LatencyMs     int64    `json:"latencyMs,omitempty"`
 	ErrorCount    int      `json:"errorCount,omitempty"`
 	Healthy       bool     `json:"healthy"`
-	Tier          string   `json:"tier,omitempty"` // standard, priority
+	Tier          string   `json:"tier,omitempty"` // standard, priority (assigned by server policy)
 	LastHeartbeat int64    `json:"lastHeartbeat"`
 }
 
-// EdgePool tracks multiple Relay/Seedbox nodes, health scores, and content availability
-// for latency-aware selection and automatic failover.
+// EdgePool tracks multiple Relay/Seedbox nodes with persistence, background health probing,
+// heartbeat expiry, latency-aware selection, and automatic failover.
 type EdgePool struct {
 	mu           sync.RWMutex
+	statePath    string
 	nodes        map[string]*EdgeNode
 	byContentSHA map[string]map[string]struct{} // sha256 -> set of nodeIDs
 	httpClient   *http.Client
 }
 
-func NewEdgePool() *EdgePool {
-	return &EdgePool{
+func NewEdgePool(stateDir string) *EdgePool {
+	p := &EdgePool{
 		nodes:        make(map[string]*EdgeNode),
 		byContentSHA: make(map[string]map[string]struct{}),
 		httpClient:   &http.Client{Timeout: 3 * time.Second},
+	}
+	if stateDir != "" {
+		dir := filepath.Join(stateDir, "accel")
+		_ = os.MkdirAll(dir, 0o755)
+		p.statePath = filepath.Join(dir, "edges.json")
+		p.load()
+	}
+	return p
+}
+
+// StartHealthLoop periodically probes registered nodes and degrades nodes whose heartbeat expired.
+func (p *EdgePool) StartHealthLoop(ctx context.Context, probeInterval, heartbeatTTL time.Duration) {
+	if probeInterval <= 0 {
+		probeInterval = 30 * time.Second
+	}
+	if heartbeatTTL <= 0 {
+		heartbeatTTL = 5 * time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(probeInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				p.CheckAll(ctx, heartbeatTTL)
+			}
+		}
+	}()
+}
+
+// CheckAll expires stale heartbeats and probes every registered node's /api/health endpoint.
+func (p *EdgePool) CheckAll(ctx context.Context, heartbeatTTL time.Duration) {
+	p.mu.RLock()
+	ids := make([]string, 0, len(p.nodes))
+	for id := range p.nodes {
+		ids = append(ids, id)
+	}
+	p.mu.RUnlock()
+
+	now := time.Now().Unix()
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		if heartbeatTTL > 0 {
+			p.mu.Lock()
+			if n, ok := p.nodes[id]; ok && n.LastHeartbeat > 0 && now-n.LastHeartbeat > int64(heartbeatTTL.Seconds()) {
+				n.Healthy = false
+			}
+			p.mu.Unlock()
+		}
+		_, _ = p.ProbeHealth(ctx, id)
 	}
 }
 
@@ -52,7 +110,7 @@ func (p *EdgePool) Register(node EdgeNode) error {
 	if !isHTTPURL(node.BaseURL) {
 		return fmt.Errorf("edge node baseUrl must be http:// or https://")
 	}
-	if node.Tier == "" {
+	if node.Tier != "priority" {
 		node.Tier = "standard"
 	}
 
@@ -70,11 +128,13 @@ func (p *EdgePool) Register(node EdgeNode) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	// Remove old hash mappings for this node before re-indexing
 	if old, exists := p.nodes[node.ID]; exists {
 		for _, h := range old.ContentHashes {
 			if set := p.byContentSHA[h]; set != nil {
 				delete(set, node.ID)
+				if len(set) == 0 {
+					delete(p.byContentSHA, h)
+				}
 			}
 		}
 		if node.LatencyMs == 0 && old.LatencyMs > 0 {
@@ -90,6 +150,7 @@ func (p *EdgePool) Register(node EdgeNode) error {
 		}
 		p.byContentSHA[h][node.ID] = struct{}{}
 	}
+	p.saveLocked()
 	return nil
 }
 
@@ -132,6 +193,7 @@ func (p *EdgePool) ProbeHealth(ctx context.Context, nodeID string) (int64, error
 		cur.ErrorCount = 0
 		cur.LatencyMs = latency
 		cur.LastHeartbeat = time.Now().Unix()
+		p.saveLocked()
 	}
 	p.mu.Unlock()
 	return latency, nil
@@ -143,11 +205,13 @@ func (p *EdgePool) ReportFailure(nodeID string) {
 	if cur, exists := p.nodes[nodeID]; exists {
 		cur.ErrorCount++
 		cur.Healthy = false
+		p.saveLocked()
 	}
 	p.mu.Unlock()
 }
 
 // SelectNodesForContent returns healthy EdgeNodes holding sha256Hex, ordered by lowest latency.
+// Returned copies have private Token fields stripped so they are never exposed to clients.
 func (p *EdgePool) SelectNodesForContent(sha256Hex string, allowPriority bool) []EdgeNode {
 	norm, err := NormalizeSHA256(sha256Hex)
 	if err != nil {
@@ -164,7 +228,9 @@ func (p *EdgePool) SelectNodesForContent(sha256Hex string, allowPriority bool) [
 		if n.Tier == "priority" && !allowPriority {
 			continue
 		}
-		out = append(out, *n)
+		cp := *n
+		cp.Token = ""
+		out = append(out, cp)
 	}
 	p.mu.RUnlock()
 
@@ -192,4 +258,47 @@ func (p *EdgePool) ListNodes() []EdgeNode {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
+}
+
+func (p *EdgePool) load() {
+	if p.statePath == "" {
+		return
+	}
+	data, err := os.ReadFile(p.statePath)
+	if err != nil {
+		return
+	}
+	var nodes []EdgeNode
+	if err := json.Unmarshal(data, &nodes); err != nil {
+		return
+	}
+	for _, n := range nodes {
+		cp := n
+		p.nodes[cp.ID] = &cp
+		for _, h := range cp.ContentHashes {
+			if p.byContentSHA[h] == nil {
+				p.byContentSHA[h] = make(map[string]struct{})
+			}
+			p.byContentSHA[h][cp.ID] = struct{}{}
+		}
+	}
+}
+
+func (p *EdgePool) saveLocked() {
+	if p.statePath == "" {
+		return
+	}
+	nodes := make([]EdgeNode, 0, len(p.nodes))
+	for _, n := range p.nodes {
+		nodes = append(nodes, *n)
+	}
+	data, err := json.MarshalIndent(nodes, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := p.statePath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, p.statePath)
 }

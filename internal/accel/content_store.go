@@ -1,6 +1,7 @@
 package accel
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -43,9 +44,10 @@ type ContentManifest struct {
 }
 
 type localFileRecord struct {
-	SHA256    string `json:"sha256"`
-	LocalPath string `json:"localPath"`
-	Length    int64  `json:"length"`
+	SHA256          string `json:"sha256"`
+	LocalPath       string `json:"localPath"`
+	Length          int64  `json:"length"`
+	ModTimeUnixNano int64  `json:"modTimeUnixNano,omitempty"`
 }
 
 type persistedContentIndex struct {
@@ -95,7 +97,7 @@ func isHTTPURL(u string) bool {
 	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
 }
 
-// Announce registers or updates a ContentManifest in the index.
+// Announce registers or updates a ContentManifest in the index, cleaning up stale reverse SHA-256 mappings.
 func (s *ContentStore) Announce(m ContentManifest) error {
 	ih, err := NormalizeInfoHash(m.InfoHash)
 	if err != nil {
@@ -139,6 +141,15 @@ func (s *ContentStore) Announce(m ContentManifest) error {
 
 	s.mu.Lock()
 	if existing, ok := s.manifests[ih]; ok {
+		// Remove stale reverse-index entries for files no longer in the manifest
+		for _, oldFile := range existing.Files {
+			if set := s.bySHA256[oldFile.SHA256]; set != nil {
+				delete(set, ih)
+				if len(set) == 0 {
+					delete(s.bySHA256, oldFile.SHA256)
+				}
+			}
+		}
 		// Merge existing non-expired sources that aren't already present
 		now := time.Now().Unix()
 		for _, oldSrc := range existing.Sources {
@@ -170,11 +181,20 @@ func (s *ContentStore) RegisterLocalFile(sha256Hex, localPath string, length int
 	if err != nil {
 		return err
 	}
+	cleaned := filepath.Clean(localPath)
+	var modNano int64
+	if fi, statErr := os.Stat(cleaned); statErr == nil && !fi.IsDir() {
+		modNano = fi.ModTime().UnixNano()
+		if length <= 0 {
+			length = fi.Size()
+		}
+	}
 	s.mu.Lock()
 	s.localFiles[h] = localFileRecord{
-		SHA256:    h,
-		LocalPath: filepath.Clean(localPath),
-		Length:    length,
+		SHA256:          h,
+		LocalPath:       cleaned,
+		Length:          length,
+		ModTimeUnixNano: modNano,
 	}
 	s.saveLocked()
 	s.mu.Unlock()
@@ -182,6 +202,7 @@ func (s *ContentStore) RegisterLocalFile(sha256Hex, localPath string, length int
 }
 
 // ResolveLocalFile verifies the local file for sha256Hex still exists with matching size.
+// If the file's modification time changed, it re-verifies SHA-256 to prevent serving tampered same-size files.
 func (s *ContentStore) ResolveLocalFile(sha256Hex string) (string, int64, bool) {
 	h, err := NormalizeSHA256(sha256Hex)
 	if err != nil {
@@ -197,12 +218,36 @@ func (s *ContentStore) ResolveLocalFile(sha256Hex string) (string, int64, bool) 
 	if statErr != nil || fi.IsDir() || (rec.Length > 0 && fi.Size() != rec.Length) {
 		return "", 0, false
 	}
+	curMod := fi.ModTime().UnixNano()
+	if rec.ModTimeUnixNano != 0 && curMod != rec.ModTimeUnixNano {
+		hr, hashErr := ComputeFileHash(context.Background(), rec.LocalPath, false)
+		if hashErr != nil || !strings.EqualFold(hr.SHA256, h) {
+			return "", 0, false
+		}
+		// Hash still matches: update recorded mtime
+		s.mu.Lock()
+		if cur, exists := s.localFiles[h]; exists {
+			cur.ModTimeUnixNano = curMod
+			s.localFiles[h] = cur
+		}
+		s.mu.Unlock()
+	}
 	return rec.LocalPath, fi.Size(), true
 }
 
+func buildContentURL(baseURL, sha256Hex string, signQuery func(string) string) string {
+	u := strings.TrimRight(baseURL, "/") + "/api/accel/content/" + sha256Hex
+	if signQuery != nil {
+		if q := signQuery(sha256Hex); q != "" {
+			u += "?" + q
+		}
+	}
+	return u
+}
+
 // LookupByInfoHash returns a copy of the ContentManifest for infoHash, enriched with any
-// locally hosted content-addressed WebSeed URL (for single-file torrents).
-func (s *ContentStore) LookupByInfoHash(infoHash, selfBaseURL, selfToken string) (*ContentManifest, bool) {
+// locally hosted content-addressed WebSeed URL (signed via signQuery instead of global admin token).
+func (s *ContentStore) LookupByInfoHash(infoHash, selfBaseURL string, signQuery func(string) string) (*ContentManifest, bool) {
 	ih, err := NormalizeInfoHash(infoHash)
 	if err != nil {
 		return nil, false
@@ -227,14 +272,11 @@ func (s *ContentStore) LookupByInfoHash(infoHash, selfBaseURL, selfToken string)
 	}
 	s.mu.RUnlock()
 
-	// If this node locally hosts the single-file torrent content, synthesize a content-addressed WebSeed URL.
+	// If this node locally hosts the single-file torrent content, synthesize a signed content-addressed WebSeed URL.
 	if selfBaseURL != "" && len(cp.Files) == 1 {
 		f := cp.Files[0]
 		if _, size, exists := s.ResolveLocalFile(f.SHA256); exists {
-			u := strings.TrimRight(selfBaseURL, "/") + "/api/accel/content/" + f.SHA256
-			if selfToken != "" {
-				u += "?token=" + selfToken
-			}
+			u := buildContentURL(selfBaseURL, f.SHA256, signQuery)
 			if _, dup := seenURL[u]; !dup {
 				cp.Sources = append(cp.Sources, ContentSource{
 					Kind:     "webseed",
@@ -251,7 +293,7 @@ func (s *ContentStore) LookupByInfoHash(infoHash, selfBaseURL, selfToken string)
 }
 
 // LookupBySHA256 returns all available sources for a file matching sha256Hex (and optional size > 0).
-func (s *ContentStore) LookupBySHA256(sha256Hex string, size int64, selfBaseURL, selfToken string) ([]ContentSource, bool) {
+func (s *ContentStore) LookupBySHA256(sha256Hex string, size int64, selfBaseURL string, signQuery func(string) string) ([]ContentSource, bool) {
 	h, err := NormalizeSHA256(sha256Hex)
 	if err != nil {
 		return nil, false
@@ -261,10 +303,7 @@ func (s *ContentStore) LookupBySHA256(sha256Hex string, size int64, selfBaseURL,
 
 	if selfBaseURL != "" {
 		if _, localSize, exists := s.ResolveLocalFile(h); exists && (size <= 0 || localSize == size) {
-			u := strings.TrimRight(selfBaseURL, "/") + "/api/accel/content/" + h
-			if selfToken != "" {
-				u += "?token=" + selfToken
-			}
+			u := buildContentURL(selfBaseURL, h, signQuery)
 			seenURL[u] = struct{}{}
 			out = append(out, ContentSource{
 				Kind: "seedbox",

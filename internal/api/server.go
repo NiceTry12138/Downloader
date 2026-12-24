@@ -24,16 +24,19 @@ import (
 )
 
 type Server struct {
-	eng       *engine.Engine
-	baseURL   string
-	authToken string
-	mux       *http.ServeMux
+	eng            *engine.Engine
+	baseURL        string
+	authToken      string
+	edgeAdminToken string
+	prioritySubs   map[string]struct{}
+	mux            *http.ServeMux
 }
 
 func NewServer(eng *engine.Engine) *Server {
 	s := &Server{
-		eng: eng,
-		mux: http.NewServeMux(),
+		eng:          eng,
+		prioritySubs: make(map[string]struct{}),
+		mux:          http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -47,8 +50,46 @@ func (s *Server) SetAuthToken(token string) {
 	s.authToken = strings.TrimSpace(token)
 }
 
+func (s *Server) SetEdgeAdminToken(token string) {
+	s.edgeAdminToken = strings.TrimSpace(token)
+}
+
+func (s *Server) SetPrioritySubjects(subs []string) {
+	m := make(map[string]struct{}, len(subs))
+	for _, sub := range subs {
+		if sub = strings.TrimSpace(sub); sub != "" {
+			m[sub] = struct{}{}
+		}
+	}
+	s.prioritySubs = m
+}
+
+func (s *Server) signContentQuery(sha256Hex string) string {
+	auth := s.eng.AccelFeedAuthority()
+	if auth == nil {
+		return ""
+	}
+	return auth.SignContentQuery(sha256Hex, 10*time.Minute)
+}
+
+func (s *Server) isSignedContentRequest(r *http.Request) bool {
+	if !strings.HasPrefix(r.URL.Path, "/api/accel/content/") {
+		return false
+	}
+	auth := s.eng.AccelFeedAuthority()
+	if auth == nil {
+		return false
+	}
+	sha := strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/accel/content/"), "/")
+	return auth.VerifyContentQuery(sha, r.URL.Query(), time.Now().Unix()) == nil
+}
+
 func (s *Server) isAuthorized(r *http.Request) bool {
 	if s.authToken == "" {
+		return true
+	}
+	// Content endpoint accepts short-lived signed content URLs without exposing global authToken.
+	if s.isSignedContentRequest(r) {
 		return true
 	}
 	// Check Bearer header first, then ?token= query param (for <video> / external players)
@@ -69,7 +110,7 @@ func (s *Server) isAuthorized(r *http.Request) bool {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, HEAD, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Entitlement-Token, X-Edge-Token")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -478,10 +519,11 @@ func (s *Server) requestBaseURL(r *http.Request) string {
 }
 
 // handleAccelMetadata implements OCP-01 Metadata Registry:
-//   GET  /api/accel/metadata/{infohash}        -> application/x-bittorrent
-//   HEAD /api/accel/metadata/{infohash}        -> 200 / 404
-//   GET  /api/accel/metadata/{infohash}/exists -> {"exists": bool}
-//   PUT  /api/accel/metadata/{infohash}        -> publish verified .torrent
+//
+//	GET  /api/accel/metadata/{infohash}        -> application/x-bittorrent
+//	HEAD /api/accel/metadata/{infohash}        -> 200 / 404
+//	GET  /api/accel/metadata/{infohash}/exists -> {"exists": bool}
+//	PUT  /api/accel/metadata/{infohash}        -> publish verified .torrent
 func (s *Server) handleAccelMetadata(w http.ResponseWriter, r *http.Request) {
 	store := s.eng.AccelMetadataStore()
 	if store == nil {
@@ -587,7 +629,7 @@ func (s *Server) handleAccelIndexLookup(w http.ResponseWriter, r *http.Request) 
 	baseURL := s.requestBaseURL(r)
 	q := r.URL.Query()
 	if ih := strings.TrimSpace(q.Get("infohash")); ih != "" {
-		manifest, ok := store.LookupByInfoHash(ih, baseURL, s.authToken)
+		manifest, ok := store.LookupByInfoHash(ih, baseURL, s.signContentQuery)
 		if !ok {
 			writeErr(w, http.StatusNotFound, "manifest not found")
 			return
@@ -600,7 +642,7 @@ func (s *Server) handleAccelIndexLookup(w http.ResponseWriter, r *http.Request) 
 		if szStr := strings.TrimSpace(q.Get("size")); szStr != "" {
 			size, _ = strconv.ParseInt(szStr, 10, 64)
 		}
-		sources, ok := store.LookupBySHA256(sha, size, baseURL, s.authToken)
+		sources, ok := store.LookupBySHA256(sha, size, baseURL, s.signContentQuery)
 		if !ok {
 			writeErr(w, http.StatusNotFound, "no sources found for sha256")
 			return
@@ -693,56 +735,56 @@ func (s *Server) handleAccelFeed(w http.ResponseWriter, r *http.Request) {
 	allowPriority := tier == "priority"
 	baseURL := s.requestBaseURL(r)
 
-	var resources []accel.FeedResource
-	seenURL := make(map[string]struct{})
-	addRes := func(fr accel.FeedResource) {
-		if _, dup := seenURL[fr.URL]; dup || fr.URL == "" {
-			return
+	buildSignedFeed := func() (*accel.ResourceFeed, error) {
+		var resources []accel.FeedResource
+		seenURL := make(map[string]struct{})
+		addRes := func(fr accel.FeedResource) {
+			if _, dup := seenURL[fr.URL]; dup || fr.URL == "" {
+				return
+			}
+			seenURL[fr.URL] = struct{}{}
+			resources = append(resources, fr)
 		}
-		seenURL[fr.URL] = struct{}{}
-		resources = append(resources, fr)
-	}
 
-	infoHash := strings.TrimPrefix(strings.ToLower(taskKey), "btih:")
-	if cStore := s.eng.AccelContentStore(); cStore != nil {
-		if manifest, ok := cStore.LookupByInfoHash(infoHash, baseURL, s.authToken); ok {
-			// Include EdgePool nodes hosting this file (ordered by latency; priority nodes gated by entitlement)
-			if edgePool := s.eng.AccelEdgePool(); edgePool != nil && len(manifest.Files) == 1 {
-				sha := manifest.Files[0].SHA256
-				for idx, node := range edgePool.SelectNodesForContent(sha, allowPriority) {
-					u := node.BaseURL + "/api/accel/content/" + sha
-					if node.Token != "" {
-						u += "?token=" + url.QueryEscape(node.Token)
+		infoHash := strings.TrimPrefix(strings.ToLower(taskKey), "btih:")
+		if cStore := s.eng.AccelContentStore(); cStore != nil {
+			if manifest, ok := cStore.LookupByInfoHash(infoHash, baseURL, s.signContentQuery); ok {
+				// Include healthy EdgePool nodes hosting this file (ordered by latency; never embed Edge admin tokens)
+				if edgePool := s.eng.AccelEdgePool(); edgePool != nil && len(manifest.Files) == 1 {
+					sha := manifest.Files[0].SHA256
+					for idx, node := range edgePool.SelectNodesForContent(sha, allowPriority) {
+						u := node.BaseURL + "/api/accel/content/" + sha
+						addRes(accel.FeedResource{
+							Kind:     "edge",
+							URL:      u,
+							TTL:      300,
+							Tier:     node.Tier,
+							Priority: 100 - idx,
+						})
+					}
+				}
+				for _, src := range manifest.Sources {
+					if src.Tier == "priority" && !allowPriority {
+						continue
+					}
+					kind := src.Kind
+					if kind == "" || kind == "seedbox" {
+						kind = "webseed"
 					}
 					addRes(accel.FeedResource{
-						Kind:     "edge",
-						URL:      u,
+						Kind:     kind,
+						URL:      src.URL,
 						TTL:      300,
-						Tier:     node.Tier,
-						Priority: 100 - idx,
+						Tier:     src.Tier,
+						Priority: 50,
 					})
 				}
 			}
-			for _, src := range manifest.Sources {
-				if src.Tier == "priority" && !allowPriority {
-					continue
-				}
-				kind := src.Kind
-				if kind == "" || kind == "seedbox" {
-					kind = "webseed"
-				}
-				addRes(accel.FeedResource{
-					Kind:     kind,
-					URL:      src.URL,
-					TTL:      300,
-					Tier:     src.Tier,
-					Priority: 50,
-				})
-			}
 		}
+		return auth.SignFeed(taskKey, tier, resources, 5*time.Minute)
 	}
 
-	feed, err := auth.SignFeed(taskKey, tier, resources, 5*time.Minute)
+	feed, err := buildSignedFeed()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -751,11 +793,29 @@ func (s *Server) handleAccelFeed(w http.ResponseWriter, r *http.Request) {
 	if strings.Contains(r.Header.Get("Accept"), "text/event-stream") {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
 		w.WriteHeader(http.StatusOK)
-		data, _ := json.Marshal(feed)
-		_, _ = fmt.Fprintf(w, "event: feed\ndata: %s\n\n", data)
-		if f, ok := w.(http.Flusher); ok {
-			f.Flush()
+		writeSSE := func(f *accel.ResourceFeed) {
+			data, _ := json.Marshal(f)
+			_, _ = fmt.Fprintf(w, "event: feed\ndata: %s\n\n", data)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+		}
+		writeSSE(feed)
+		if r.URL.Query().Get("watch") == "1" {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+					if nextFeed, fErr := buildSignedFeed(); fErr == nil {
+						writeSSE(nextFeed)
+					}
+				}
+			}
 		}
 		return
 	}
@@ -777,9 +837,13 @@ func (s *Server) handleAccelEntitlementRefresh(w http.ResponseWriter, r *http.Re
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
 
-	// Server decides tier strictly based on server-side policy (authenticated callers get standard by default).
+	sub := strings.TrimSpace(req.Sub)
+	// Server decides tier strictly based on server-side priority allowlist; clients cannot self-elevate.
 	tier := "standard"
-	token, claims, err := auth.IssueEntitlement(strings.TrimSpace(req.Sub), tier, 15*time.Minute)
+	if _, ok := s.prioritySubs[sub]; ok {
+		tier = "priority"
+	}
+	token, claims, err := auth.IssueEntitlement(sub, tier, 15*time.Minute)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -819,16 +883,29 @@ func (s *Server) handleAccelEdgeRegister(w http.ResponseWriter, r *http.Request)
 		writeErr(w, http.StatusServiceUnavailable, "edge pool unavailable")
 		return
 	}
+	edgeAdminAuthed := false
+	if s.edgeAdminToken != "" {
+		got := strings.TrimSpace(r.Header.Get("X-Edge-Token"))
+		if subtle.ConstantTimeCompare([]byte(got), []byte(s.edgeAdminToken)) != 1 {
+			writeErr(w, http.StatusForbidden, "forbidden: valid X-Edge-Token required for edge registration")
+			return
+		}
+		edgeAdminAuthed = true
+	}
 	var node accel.EdgeNode
 	if err := json.NewDecoder(io.LimitReader(r.Body, 1024*1024)).Decode(&node); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid JSON edge node")
 		return
 	}
+	// Only edge-admin authenticated registrations may claim priority tier; otherwise force standard.
+	if !edgeAdminAuthed {
+		node.Tier = "standard"
+	}
 	if err := pool.Register(node); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": node.ID})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": node.ID, "tier": node.Tier})
 }
 
 func (s *Server) handleAccelEdgeList(w http.ResponseWriter, r *http.Request) {

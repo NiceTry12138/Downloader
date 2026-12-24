@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,11 +131,12 @@ func TestContentStoreAnnounceLookupAndLocalResolve(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	m, ok := store.LookupByInfoHash(ih, "http://relay.local:8787", "tok123")
+	signFn := func(sha string) string { return "exp=9999999999&nonce=abc&sig=test" }
+	m, ok := store.LookupByInfoHash(ih, "http://relay.local:8787", signFn)
 	if !ok || len(m.Sources) != 1 {
 		t.Fatalf("expected 1 synthesized local webseed source, got ok=%v sources=%+v", ok, m)
 	}
-	wantURL := "http://relay.local:8787/api/accel/content/" + shaHex + "?token=tok123"
+	wantURL := "http://relay.local:8787/api/accel/content/" + shaHex + "?exp=9999999999&nonce=abc&sig=test"
 	if m.Sources[0].URL != wantURL {
 		t.Fatalf("unexpected webseed URL: got %q want %q", m.Sources[0].URL, wantURL)
 	}
@@ -144,8 +146,36 @@ func TestContentStoreAnnounceLookupAndLocalResolve(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if srcs, ok := store2.LookupBySHA256(shaHex, int64(len(payload)), "http://relay.local:8787", ""); !ok || len(srcs) != 1 {
+	if srcs, ok := store2.LookupBySHA256(shaHex, int64(len(payload)), "http://relay.local:8787", nil); !ok || len(srcs) != 1 {
 		t.Fatalf("expected persisted sha256 lookup to succeed, got ok=%v len=%d", ok, len(srcs))
+	}
+
+	// Updating manifest with a new file SHA must clean up stale reverse-index entry for old shaHex
+	newSHA := strings.Repeat("c", 64)
+	if err := store2.Announce(ContentManifest{
+		InfoHash: ih,
+		Name:     "clip-v2.mp4",
+		Files:    []ContentFileEntry{{Path: "clip-v2.mp4", Length: 100, SHA256: newSHA}},
+		Sources:  []ContentSource{{Kind: "webseed", URL: "https://cdn.example.com/v2.mp4"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store2.LookupBySHA256(shaHex, 0, "", nil); ok {
+		t.Fatalf("expected stale reverse index for old sha256 to be cleaned up")
+	}
+
+	// Overwriting local file with same-size different content + newer mtime must be detected and rejected
+	tamperedPayload := make([]byte, len(payload))
+	for i := range tamperedPayload {
+		tamperedPayload[i] = 'X'
+	}
+	if err := os.WriteFile(dataFile, tamperedPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(dataFile, future, future)
+	if _, _, ok := store2.ResolveLocalFile(shaHex); ok {
+		t.Fatalf("expected same-size tampered local file to be rejected")
 	}
 
 	// Delete local file -> ResolveLocalFile must report unavailable
@@ -156,7 +186,8 @@ func TestContentStoreAnnounceLookupAndLocalResolve(t *testing.T) {
 }
 
 func TestFeedSigningVerificationAntiReplayAndExpiry(t *testing.T) {
-	auth, err := NewFeedAuthority(t.TempDir())
+	stateDir := t.TempDir()
+	auth, err := NewFeedAuthority(stateDir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +196,8 @@ func TestFeedSigningVerificationAntiReplayAndExpiry(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	feed, err := auth.SignFeed("btih:0123456789abcdef0123456789abcdef01234567", "standard", []FeedResource{
+	taskKey := "btih:0123456789abcdef0123456789abcdef01234567"
+	feed, err := auth.SignFeed(taskKey, "standard", []FeedResource{
 		{Kind: "webseed", URL: "https://cdn.example.com/file.mp4", TTL: 300, Tier: "standard"},
 	}, 5*time.Minute)
 	if err != nil {
@@ -174,26 +206,66 @@ func TestFeedSigningVerificationAntiReplayAndExpiry(t *testing.T) {
 
 	now := feed.IssuedAt
 	// Valid verification
-	if err := VerifyFeed(feed, auth.PublicKey(), now, 0); err != nil {
+	if err := VerifyFeed(feed, taskKey, auth.PublicKey(), now, 0); err != nil {
 		t.Fatalf("VerifyFeed failed on valid feed: %v", err)
 	}
+	// TaskKey mismatch check
+	if err := VerifyFeed(feed, "btih:ffffffffffffffffffffffffffffffffffffffff", auth.PublicKey(), now, 0); !errors.Is(err, ErrTaskKeyMismatch) {
+		t.Fatalf("expected ErrTaskKeyMismatch, got %v", err)
+	}
 	// Replay check (same sequence)
-	if err := VerifyFeed(feed, auth.PublicKey(), now, feed.Sequence); !errors.Is(err, ErrFeedReplay) {
+	if err := VerifyFeed(feed, taskKey, auth.PublicKey(), now, feed.Sequence); !errors.Is(err, ErrFeedReplay) {
 		t.Fatalf("expected ErrFeedReplay, got %v", err)
 	}
 	// Expired feed check
-	if err := VerifyFeed(feed, auth.PublicKey(), feed.ExpiresAt+1, 0); !errors.Is(err, ErrFeedExpired) {
+	if err := VerifyFeed(feed, taskKey, auth.PublicKey(), feed.ExpiresAt+1, 0); !errors.Is(err, ErrFeedExpired) {
 		t.Fatalf("expected ErrFeedExpired, got %v", err)
 	}
 	// Wrong public key check
-	if err := VerifyFeed(feed, otherAuth.PublicKey(), now, 0); !errors.Is(err, ErrInvalidSignature) {
+	if err := VerifyFeed(feed, taskKey, otherAuth.PublicKey(), now, 0); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature for wrong key, got %v", err)
 	}
 	// Tampered payload check
 	tampered := *feed
 	tampered.Resources = []FeedResource{{Kind: "webseed", URL: "https://evil.example.com/file.mp4", TTL: 300}}
-	if err := VerifyFeed(&tampered, auth.PublicKey(), now, 0); !errors.Is(err, ErrInvalidSignature) {
+	if err := VerifyFeed(&tampered, taskKey, auth.PublicKey(), now, 0); !errors.Is(err, ErrInvalidSignature) {
 		t.Fatalf("expected ErrInvalidSignature for tampered feed, got %v", err)
+	}
+	// Invalid URL scheme check
+	badScheme := *feed
+	badScheme.Resources = []FeedResource{{Kind: "webseed", URL: "file:///etc/passwd", TTL: 300}}
+	if err := VerifyFeed(&badScheme, taskKey, auth.PublicKey(), now, 0); !errors.Is(err, ErrInvalidResource) {
+		t.Fatalf("expected ErrInvalidResource for file:// scheme, got %v", err)
+	}
+
+	// Sequence persistence across restart: reloading FeedAuthority must continue from seq+1
+	authReloaded, err := NewFeedAuthority(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feed2, err := authReloaded.SignFeed(taskKey, "standard", nil, 5*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if feed2.Sequence <= feed.Sequence {
+		t.Fatalf("expected persisted sequence > %d after restart, got %d", feed.Sequence, feed2.Sequence)
+	}
+
+	// Content URL signing & verification
+	sha := strings.Repeat("d", 64)
+	qStr := auth.SignContentQuery(sha, 2*time.Minute)
+	vals, err := url.ParseQuery(qStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.VerifyContentQuery(sha, vals, time.Now().Unix()); err != nil {
+		t.Fatalf("VerifyContentQuery failed on valid query: %v", err)
+	}
+	if err := auth.VerifyContentQuery(strings.Repeat("e", 64), vals, time.Now().Unix()); !errors.Is(err, ErrInvalidSignature) {
+		t.Fatalf("expected ErrInvalidSignature for wrong sha, got %v", err)
+	}
+	if err := auth.VerifyContentQuery(sha, vals, time.Now().Unix()+3600); !errors.Is(err, ErrTokenExpired) {
+		t.Fatalf("expected ErrTokenExpired for expired query, got %v", err)
 	}
 }
 
@@ -223,16 +295,20 @@ func TestEntitlementIssueVerifyAndExpiry(t *testing.T) {
 }
 
 func TestEdgePoolLatencyOrderingAndFailover(t *testing.T) {
-	pool := NewEdgePool()
+	stateDir := t.TempDir()
+	pool := NewEdgePool(stateDir)
 	sha := strings.Repeat("a", 64)
 
-	_ = pool.Register(EdgeNode{ID: "edge-slow", BaseURL: "http://slow.local:8787", ContentHashes: []string{sha}, LatencyMs: 80, Tier: "standard"})
-	_ = pool.Register(EdgeNode{ID: "edge-fast", BaseURL: "http://fast.local:8787", ContentHashes: []string{sha}, LatencyMs: 15, Tier: "standard"})
-	_ = pool.Register(EdgeNode{ID: "edge-vip", BaseURL: "http://vip.local:8787", ContentHashes: []string{sha}, LatencyMs: 5, Tier: "priority"})
+	_ = pool.Register(EdgeNode{ID: "edge-slow", BaseURL: "http://slow.local:8787", Token: "secret-slow", ContentHashes: []string{sha}, LatencyMs: 80, Tier: "standard"})
+	_ = pool.Register(EdgeNode{ID: "edge-fast", BaseURL: "http://fast.local:8787", Token: "secret-fast", ContentHashes: []string{sha}, LatencyMs: 15, Tier: "standard"})
+	_ = pool.Register(EdgeNode{ID: "edge-vip", BaseURL: "http://vip.local:8787", Token: "secret-vip", ContentHashes: []string{sha}, LatencyMs: 5, Tier: "priority"})
 
 	stdNodes := pool.SelectNodesForContent(sha, false)
 	if len(stdNodes) != 2 || stdNodes[0].ID != "edge-fast" || stdNodes[1].ID != "edge-slow" {
 		t.Fatalf("unexpected standard node order: %+v", stdNodes)
+	}
+	if stdNodes[0].Token != "" {
+		t.Fatalf("SelectNodesForContent must strip private Token")
 	}
 
 	priNodes := pool.SelectNodesForContent(sha, true)
@@ -245,5 +321,11 @@ func TestEdgePoolLatencyOrderingAndFailover(t *testing.T) {
 	afterFail := pool.SelectNodesForContent(sha, false)
 	if len(afterFail) != 1 || afterFail[0].ID != "edge-slow" {
 		t.Fatalf("expected failover to edge-slow, got %+v", afterFail)
+	}
+
+	// Verify persistence across reload
+	poolReloaded := NewEdgePool(stateDir)
+	if nodes := poolReloaded.ListNodes(); len(nodes) != 3 {
+		t.Fatalf("expected 3 persisted edge nodes after reload, got %d", len(nodes))
 	}
 }

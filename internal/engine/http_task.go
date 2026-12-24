@@ -437,12 +437,35 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 	return s, e, tot, true
 }
 
-func validatorsMatch(savedETag, savedLM, curETag, curLM string) bool {
-	if savedETag != "" && curETag != "" && savedETag != curETag {
-		return false
+// parseUnsatisfiedContentRange parses an HTTP 416 Content-Range header of the form "bytes */total".
+func parseUnsatisfiedContentRange(header string) (int64, bool) {
+	header = strings.TrimSpace(header)
+	if !strings.HasPrefix(strings.ToLower(header), "bytes ") {
+		return 0, false
 	}
-	if savedLM != "" && curLM != "" && savedLM != curLM {
-		return false
+	spec := strings.TrimSpace(header[6:])
+	if !strings.HasPrefix(spec, "*/") {
+		return 0, false
+	}
+	tot, err := strconv.ParseInt(strings.TrimSpace(spec[2:]), 10, 64)
+	if err != nil || tot <= 0 {
+		return 0, false
+	}
+	return tot, true
+}
+
+func validatorsMatch(savedETag, savedLM, curETag, curLM string) bool {
+	// If either side has an ETag, both must present the exact same ETag.
+	if savedETag != "" || curETag != "" {
+		if savedETag != curETag {
+			return false
+		}
+	}
+	// If either side has a Last-Modified, both must present the exact same Last-Modified.
+	if savedLM != "" || curLM != "" {
+		if savedLM != curLM {
+			return false
+		}
 	}
 	return true
 }
@@ -800,15 +823,16 @@ func (h *HTTPTask) runSingle(ctx context.Context, client *http.Client, allowResu
 	var existing int64
 	if allowResume {
 		if rs, ok := h.readResumeState(); ok {
-			if validatorsMatch(rs.ETag, rs.LastModified, pr.etag, pr.lastModified) {
-				if fi, err := os.Stat(h.partPath()); err == nil && fi.Size() > 0 {
+			sizeOK := rs.TotalSize <= 0 || pr.contentLen <= 0 || rs.TotalSize == pr.contentLen
+			if sizeOK && validatorsMatch(rs.ETag, rs.LastModified, pr.etag, pr.lastModified) {
+				if fi, err := os.Stat(h.partPath()); err == nil && fi.Size() > 0 && (pr.contentLen <= 0 || fi.Size() <= pr.contentLen) {
 					existing = fi.Size()
 				}
 			} else {
 				_ = os.Remove(h.partPath())
 				_ = os.Remove(h.resumeStatePath())
 			}
-		} else if fi, err := os.Stat(h.partPath()); err == nil && fi.Size() > 0 {
+		} else if fi, err := os.Stat(h.partPath()); err == nil && fi.Size() > 0 && (pr.contentLen <= 0 || fi.Size() <= pr.contentLen) {
 			existing = fi.Size()
 		} else if fi, err := os.Stat(h.SavePath); err == nil && fi.Size() > 0 && (pr.contentLen <= 0 || fi.Size() < pr.contentLen) {
 			// Legacy/pre-existing partial file: move to .part so atomic finalize works cleanly
@@ -838,12 +862,25 @@ func (h *HTTPTask) runSingle(ctx context.Context, client *http.Client, allowResu
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && existing > 0 {
-		if err := os.Rename(h.partPath(), h.SavePath); err == nil {
-			_ = os.Remove(h.resumeStatePath())
-			h.downloaded.Store(existing)
-			h.markCompleted()
-			return
+		crTotal, crOK := parseUnsatisfiedContentRange(resp.Header.Get("Content-Range"))
+		// Only mark completed on 416 if the server explicitly confirms total == existing
+		// and it matches our probe size (never finalize an oversized/stale .part file).
+		if crOK && existing == crTotal && (pr.contentLen <= 0 || existing == pr.contentLen) {
+			if fi, statErr := os.Stat(h.partPath()); statErr == nil && fi.Size() == crTotal {
+				if err := os.Rename(h.partPath(), h.SavePath); err == nil {
+					_ = os.Remove(h.resumeStatePath())
+					h.downloaded.Store(existing)
+					h.markCompleted()
+					return
+				}
+			}
 		}
+		// Stale or oversized .part file: discard and restart cleanly from offset 0.
+		_ = resp.Body.Close()
+		_ = os.Remove(h.partPath())
+		_ = os.Remove(h.resumeStatePath())
+		h.runSingle(ctx, client, false, pr)
+		return
 	}
 	if resp.StatusCode >= 400 {
 		h.setError(fmt.Errorf("HTTP %d", resp.StatusCode))
@@ -854,8 +891,10 @@ func (h *HTTPTask) runSingle(ctx context.Context, client *http.Client, allowResu
 	var expectedTotal int64 = pr.contentLen
 	if existing > 0 && resp.StatusCode == http.StatusPartialContent {
 		crStart, _, crTotal, crOK := parseContentRange(resp.Header.Get("Content-Range"))
-		if !crOK || crStart != existing {
-			h.setError(fmt.Errorf("invalid Content-Range %q for resume offset %d", resp.Header.Get("Content-Range"), existing))
+		if !crOK || crStart != existing || (pr.contentLen > 0 && crTotal > 0 && crTotal != pr.contentLen) {
+			_ = os.Remove(h.partPath())
+			_ = os.Remove(h.resumeStatePath())
+			h.setError(fmt.Errorf("invalid Content-Range %q for resume offset %d (probeLen=%d)", resp.Header.Get("Content-Range"), existing, pr.contentLen))
 			return
 		}
 		f, err = os.OpenFile(h.partPath(), os.O_WRONLY|os.O_APPEND, 0o644)

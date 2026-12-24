@@ -85,6 +85,13 @@ func TestSettingsRestartSemantics(t *testing.T) {
 	if !res2.RequiresRestart || len(res2.RestartFields) != 2 {
 		t.Fatalf("expected RequiresRestart=true with 2 fields, got %+v", res2)
 	}
+	// Runtime DownloadDir() must remain on activeDownloadDir until restart (no split-brain!)
+	if e.DownloadDir() != dlDir {
+		t.Fatalf("expected runtime DownloadDir()=%q before restart, got %q", dlDir, e.DownloadDir())
+	}
+	if e.GetSettings().DownloadDir != newDir {
+		t.Fatalf("expected pending configured DownloadDir=%q, got %q", newDir, e.GetSettings().DownloadDir)
+	}
 }
 
 func TestRemoveEmptyParentDirs(t *testing.T) {

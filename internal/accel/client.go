@@ -195,6 +195,9 @@ func (c *Client) LookupByInfoHash(ctx context.Context, infoHashHex string) (*Con
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 4*1024*1024)).Decode(&m); err != nil {
 		return nil, err
 	}
+	if !strings.EqualFold(strings.TrimSpace(m.InfoHash), h) {
+		return nil, ErrInfoHashMismatch
+	}
 	return &m, nil
 }
 
@@ -294,7 +297,7 @@ func (c *Client) FetchFeed(ctx context.Context, taskKey, entitlementToken string
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2*1024*1024)).Decode(&feed); err != nil {
 		return nil, err
 	}
-	if err := VerifyFeed(&feed, pubKey, time.Now().Unix(), lastSeq); err != nil {
+	if err := VerifyFeed(&feed, taskKey, pubKey, time.Now().Unix(), lastSeq); err != nil {
 		return nil, err
 	}
 	return &feed, nil
@@ -302,6 +305,11 @@ func (c *Client) FetchFeed(ctx context.Context, taskKey, entitlementToken string
 
 // RegisterEdge registers or refreshes an EdgeNode in the Control Plane EdgePool.
 func (c *Client) RegisterEdge(ctx context.Context, node EdgeNode) error {
+	return c.RegisterEdgeWithAdminToken(ctx, node, "")
+}
+
+// RegisterEdgeWithAdminToken registers an EdgeNode with an optional X-Edge-Token header.
+func (c *Client) RegisterEdgeWithAdminToken(ctx context.Context, node EdgeNode, edgeAdminToken string) error {
 	if c.baseURL == "" {
 		return fmt.Errorf("accel URL not configured")
 	}
@@ -317,6 +325,9 @@ func (c *Client) RegisterEdge(ctx context.Context, node EdgeNode) error {
 		return err
 	}
 	c.setAuth(req)
+	if edgeAdminToken != "" {
+		req.Header.Set("X-Edge-Token", edgeAdminToken)
+	}
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)

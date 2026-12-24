@@ -2,29 +2,40 @@ package accel
 
 import (
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	MaxFeedResources = 64
+	MaxFeedTTLSecs   = 86400 // 24 hours
 )
 
 var (
 	ErrInvalidSignature = errors.New("invalid ed25519 signature")
 	ErrFeedExpired      = errors.New("resource feed expired")
 	ErrFeedReplay       = errors.New("resource feed sequence is stale or replayed")
+	ErrTaskKeyMismatch  = errors.New("resource feed taskKey does not match requested task")
+	ErrInvalidResource  = errors.New("resource feed contains invalid resource entry")
 	ErrTokenExpired     = errors.New("entitlement token expired")
 	ErrInvalidToken     = errors.New("invalid entitlement token")
 )
 
 type FeedResource struct {
-	Kind     string `json:"kind"`               // webseed, tracker, edge, http-mirror
+	Kind     string `json:"kind"` // webseed, tracker, edge, http-mirror
 	URL      string `json:"url"`
 	TTL      int64  `json:"ttl,omitempty"`      // seconds
 	Tier     string `json:"tier,omitempty"`     // standard, priority
@@ -62,13 +73,15 @@ type EntitlementClaims struct {
 	Exp      int64    `json:"exp"`
 }
 
-// FeedAuthority manages the server-side Ed25519 keypair, signs ResourceFeeds with
-// monotonic sequence numbers, and issues/verifies short-lived Entitlement tokens.
+// FeedAuthority manages the server-side Ed25519 keypair, an independent content-URL HMAC key,
+// persistent monotonic feed sequences, and short-lived Entitlement tokens.
 type FeedAuthority struct {
-	mu      sync.Mutex
-	privKey ed25519.PrivateKey
-	pubKey  ed25519.PublicKey
-	seqs    map[string]uint64
+	mu         sync.Mutex
+	privKey    ed25519.PrivateKey
+	pubKey     ed25519.PublicKey
+	contentKey []byte
+	seqPath    string
+	seqs       map[string]uint64
 }
 
 func NewFeedAuthority(stateDir string) (*FeedAuthority, error) {
@@ -76,8 +89,9 @@ func NewFeedAuthority(stateDir string) (*FeedAuthority, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("create accel dir: %w", err)
 	}
-	keyPath := filepath.Join(dir, "feed_ed25519.key")
 
+	// 1. Load or generate Ed25519 keypair
+	keyPath := filepath.Join(dir, "feed_ed25519.key")
 	var priv ed25519.PrivateKey
 	if raw, err := os.ReadFile(keyPath); err == nil {
 		decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
@@ -101,11 +115,44 @@ func NewFeedAuthority(stateDir string) (*FeedAuthority, error) {
 		}
 	}
 
+	// 2. Load or generate dedicated 32-byte HMAC key for short-lived content URLs
+	//    (strictly separated from the global API management token).
+	contentKeyPath := filepath.Join(dir, "content_signing.key")
+	var contentKey []byte
+	if raw, err := os.ReadFile(contentKeyPath); err == nil {
+		decoded, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
+		if decErr == nil && len(decoded) == 32 {
+			contentKey = decoded
+		}
+	}
+	if len(contentKey) != 32 {
+		contentKey = make([]byte, 32)
+		if _, err := rand.Read(contentKey); err != nil {
+			return nil, fmt.Errorf("generate content key: %w", err)
+		}
+		tmp := contentKeyPath + ".tmp"
+		if err := os.WriteFile(tmp, []byte(base64.StdEncoding.EncodeToString(contentKey)+"\n"), 0o600); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(tmp, contentKeyPath); err != nil {
+			return nil, err
+		}
+	}
+
+	// 3. Load persisted monotonic feed sequence numbers
+	seqPath := filepath.Join(dir, "feed_seqs.json")
+	seqs := make(map[string]uint64)
+	if raw, err := os.ReadFile(seqPath); err == nil {
+		_ = json.Unmarshal(raw, &seqs)
+	}
+
 	pub := priv.Public().(ed25519.PublicKey)
 	return &FeedAuthority{
-		privKey: priv,
-		pubKey:  pub,
-		seqs:    make(map[string]uint64),
+		privKey:    priv,
+		pubKey:     pub,
+		contentKey: contentKey,
+		seqPath:    seqPath,
+		seqs:       seqs,
 	}, nil
 }
 
@@ -125,6 +172,60 @@ func ParsePublicKeyBase64(b64 string) (ed25519.PublicKey, error) {
 	return ed25519.PublicKey(raw), nil
 }
 
+// SignContentQuery produces URL query parameters (exp, nonce, sig) scoped strictly to reading sha256Hex.
+func (a *FeedAuthority) SignContentQuery(sha256Hex string, ttl time.Duration) string {
+	norm, err := NormalizeSHA256(sha256Hex)
+	if err != nil {
+		return ""
+	}
+	if ttl <= 0 {
+		ttl = 10 * time.Minute
+	}
+	exp := time.Now().Unix() + int64(ttl.Seconds())
+	nonceBytes := make([]byte, 8)
+	_, _ = rand.Read(nonceBytes)
+	nonce := hex.EncodeToString(nonceBytes)
+
+	sig := a.computeContentMAC(norm, exp, nonce)
+	q := url.Values{}
+	q.Set("exp", strconv.FormatInt(exp, 10))
+	q.Set("nonce", nonce)
+	q.Set("sig", sig)
+	return q.Encode()
+}
+
+// VerifyContentQuery verifies a short-lived signed content URL for sha256Hex.
+func (a *FeedAuthority) VerifyContentQuery(sha256Hex string, q url.Values, now int64) error {
+	norm, err := NormalizeSHA256(sha256Hex)
+	if err != nil {
+		return err
+	}
+	expStr := strings.TrimSpace(q.Get("exp"))
+	nonce := strings.TrimSpace(q.Get("nonce"))
+	sig := strings.TrimSpace(q.Get("sig"))
+	if expStr == "" || nonce == "" || sig == "" {
+		return ErrInvalidSignature
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil {
+		return ErrInvalidSignature
+	}
+	if exp <= now {
+		return ErrTokenExpired
+	}
+	want := a.computeContentMAC(norm, exp, nonce)
+	if !hmac.Equal([]byte(sig), []byte(want)) {
+		return ErrInvalidSignature
+	}
+	return nil
+}
+
+func (a *FeedAuthority) computeContentMAC(sha256Hex string, exp int64, nonce string) string {
+	mac := hmac.New(sha256.New, a.contentKey)
+	_, _ = fmt.Fprintf(mac, "content:%s:%d:%s", sha256Hex, exp, nonce)
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
 func canonicalBytes(f *ResourceFeed) ([]byte, error) {
 	res := f.Resources
 	if res == nil {
@@ -142,7 +243,22 @@ func canonicalBytes(f *ResourceFeed) ([]byte, error) {
 	})
 }
 
-// SignFeed builds and signs a ResourceFeed with a monotonic sequence number and random nonce.
+func (a *FeedAuthority) saveSeqsLocked() {
+	if a.seqPath == "" {
+		return
+	}
+	data, err := json.Marshal(a.seqs)
+	if err != nil {
+		return
+	}
+	tmp := a.seqPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, a.seqPath)
+}
+
+// SignFeed builds and signs a ResourceFeed with a persistent monotonic sequence number and random nonce.
 func (a *FeedAuthority) SignFeed(taskKey, tier string, resources []FeedResource, ttl time.Duration) (*ResourceFeed, error) {
 	if ttl <= 0 {
 		ttl = 5 * time.Minute
@@ -157,6 +273,7 @@ func (a *FeedAuthority) SignFeed(taskKey, tier string, resources []FeedResource,
 	a.mu.Lock()
 	a.seqs[taskKey]++
 	seq := a.seqs[taskKey]
+	a.saveSeqsLocked()
 	a.mu.Unlock()
 
 	if resources == nil {
@@ -181,19 +298,44 @@ func (a *FeedAuthority) SignFeed(taskKey, tier string, resources []FeedResource,
 	return feed, nil
 }
 
-// VerifyFeed verifies the Ed25519 signature, expiration, and monotonic sequence of a ResourceFeed.
-func VerifyFeed(feed *ResourceFeed, pubKey ed25519.PublicKey, now int64, lastSeq uint64) error {
+// VerifyFeed verifies the Ed25519 signature, taskKey binding, expiration, monotonic sequence,
+// and resource sanity (scheme, count, TTL bounds).
+func VerifyFeed(feed *ResourceFeed, expectedTaskKey string, pubKey ed25519.PublicKey, now int64, lastSeq uint64) error {
 	if feed == nil || len(pubKey) != ed25519.PublicKeySize {
 		return ErrInvalidSignature
 	}
 	if feed.Version != 1 {
 		return fmt.Errorf("unsupported feed version %d", feed.Version)
 	}
+	if expectedTaskKey != "" && feed.TaskKey != expectedTaskKey {
+		return ErrTaskKeyMismatch
+	}
 	if feed.ExpiresAt <= now {
 		return ErrFeedExpired
 	}
 	if feed.Sequence <= lastSeq {
 		return ErrFeedReplay
+	}
+	if len(feed.Resources) > MaxFeedResources {
+		return ErrInvalidResource
+	}
+	for _, r := range feed.Resources {
+		if r.TTL < 0 || r.TTL > MaxFeedTTLSecs {
+			return ErrInvalidResource
+		}
+		u := strings.TrimSpace(r.URL)
+		switch strings.ToLower(strings.TrimSpace(r.Kind)) {
+		case "tracker":
+			if !strings.HasPrefix(u, "udp://") && !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+				return ErrInvalidResource
+			}
+		case "webseed", "edge", "http-mirror", "":
+			if !isHTTPURL(u) {
+				return ErrInvalidResource
+			}
+		default:
+			return ErrInvalidResource
+		}
 	}
 	if !strings.HasPrefix(feed.Signature, "ed25519:") {
 		return ErrInvalidSignature

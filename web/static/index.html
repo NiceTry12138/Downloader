@@ -172,6 +172,8 @@
         <textarea id="input-accel-url" rows="1" placeholder="http://1.2.3.4:8787"></textarea>
         <label class="field-label">控制面密钥（Accel Token）</label>
         <textarea id="input-accel-token" rows="1" placeholder="mysecret123"></textarea>
+        <label class="field-label">可选：固定 Feed 验签公钥（Base64 Ed25519，留空则自动拉取）</label>
+        <textarea id="input-accel-feed-pubkey" rows="1" placeholder="留空自动从控制面拉取"></textarea>
         <div style="display:flex;flex-wrap:wrap;gap:14px;margin-top:6px;">
           <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;">
             <input id="input-accel-pub-meta" type="checkbox" />

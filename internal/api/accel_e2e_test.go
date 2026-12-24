@@ -111,12 +111,19 @@ func TestOCP01AndOCP02DeadTorrentRevivalE2E(t *testing.T) {
 		t.Fatalf("AnnounceContent failed: %v", err)
 	}
 
-	// Lookup manifest -> must return synthesized content-addressed WebSeed URL
+	// Lookup manifest -> must return synthesized signed content-addressed WebSeed URL
+	// and must NEVER leak the global management token ("ocp-secret").
 	manifest, err := client.LookupByInfoHash(context.Background(), infoHash)
 	if err != nil || len(manifest.Sources) == 0 {
 		t.Fatalf("LookupByInfoHash failed: err=%v manifest=%+v", err, manifest)
 	}
 	webSeedURL := manifest.Sources[0].URL
+	if strings.Contains(webSeedURL, "ocp-secret") {
+		t.Fatalf("content WebSeed URL must NOT leak global authToken: %q", webSeedURL)
+	}
+	if !strings.Contains(webSeedURL, "sig=") || !strings.Contains(webSeedURL, "exp=") {
+		t.Fatalf("expected short-lived signed content URL, got %q", webSeedURL)
+	}
 
 	// 6. Isolated BitTorrent client (NoDHT, DisableTrackers, zero peers!) revives the dead torrent
 	//    purely from the OCP-01 Registry metadata + OCP-02 content-addressed WebSeed.
@@ -171,6 +178,8 @@ func TestOCP03AndOCP04SignedFeedEntitlementAndEdgeFailoverE2E(t *testing.T) {
 
 	srv := NewServer(eng)
 	srv.SetAuthToken("ctrl-token")
+	srv.SetEdgeAdminToken("edge-admin-secret")
+	srv.SetPrioritySubjects([]string{"vip-1"})
 	ctrlTS := httptest.NewServer(srv)
 	defer ctrlTS.Close()
 	srv.SetBaseURL(ctrlTS.URL)
@@ -199,15 +208,22 @@ func TestOCP03AndOCP04SignedFeedEntitlementAndEdgeFailoverE2E(t *testing.T) {
 		t.Fatalf("AnnounceContent failed: %v", err)
 	}
 
-	// Register edgeA (priority) and edgeB (standard)
+	// Registering an edge without X-Edge-Token must be rejected (403 Forbidden)
 	if err := client.RegisterEdge(context.Background(), accel.EdgeNode{
-		ID: "edge-a", BaseURL: edgeA.URL, ContentHashes: []string{sha}, Tier: "priority",
-	}); err != nil {
+		ID: "spoof-edge", BaseURL: edgeA.URL, ContentHashes: []string{sha}, Tier: "priority",
+	}); err == nil {
+		t.Fatalf("expected 403 error when registering edge without X-Edge-Token")
+	}
+
+	// Register edgeA (priority, with private health token) and edgeB (standard) using edge admin token
+	if err := client.RegisterEdgeWithAdminToken(context.Background(), accel.EdgeNode{
+		ID: "edge-a", BaseURL: edgeA.URL, Token: "edge-private-secret", ContentHashes: []string{sha}, Tier: "priority",
+	}, "edge-admin-secret"); err != nil {
 		t.Fatalf("RegisterEdge A failed: %v", err)
 	}
-	if err := client.RegisterEdge(context.Background(), accel.EdgeNode{
+	if err := client.RegisterEdgeWithAdminToken(context.Background(), accel.EdgeNode{
 		ID: "edge-b", BaseURL: edgeB.URL, ContentHashes: []string{sha}, Tier: "standard",
-	}); err != nil {
+	}, "edge-admin-secret"); err != nil {
 		t.Fatalf("RegisterEdge B failed: %v", err)
 	}
 
@@ -225,7 +241,7 @@ func TestOCP03AndOCP04SignedFeedEntitlementAndEdgeFailoverE2E(t *testing.T) {
 		t.Fatalf("FetchPublicKey failed: %v", err)
 	}
 
-	// 1. Standard entitlement -> must NOT receive priority edge-a, only standard edge-b
+	// 1. Standard entitlement (sub not in priority allowlist) -> must NOT receive priority edge-a
 	stdTok, stdClaims, err := client.RefreshEntitlement(context.Background(), "mac-1")
 	if err != nil || stdClaims.Tier != "standard" {
 		t.Fatalf("RefreshEntitlement failed: err=%v claims=%+v", err, stdClaims)
@@ -238,10 +254,10 @@ func TestOCP03AndOCP04SignedFeedEntitlementAndEdgeFailoverE2E(t *testing.T) {
 		t.Fatalf("expected only standard edgeB, got %+v", feed1.Resources)
 	}
 
-	// 2. Valid priority entitlement -> receives both edgeA and edgeB with strictly increasing sequence
-	priTok, _, err := eng.AccelFeedAuthority().IssueEntitlement("vip-1", "priority", 5*time.Minute)
-	if err != nil {
-		t.Fatal(err)
+	// 2. Priority entitlement obtained via real /api/accel/entitlement/refresh for authorized sub "vip-1"
+	priTok, priClaims, err := client.RefreshEntitlement(context.Background(), "vip-1")
+	if err != nil || priClaims.Tier != "priority" {
+		t.Fatalf("RefreshEntitlement for vip-1 failed: err=%v claims=%+v", err, priClaims)
 	}
 	feed2, err := client.FetchFeed(context.Background(), "btih:"+infoHash, priTok, pubKey, feed1.Sequence)
 	if err != nil {
@@ -249,6 +265,11 @@ func TestOCP03AndOCP04SignedFeedEntitlementAndEdgeFailoverE2E(t *testing.T) {
 	}
 	if feed2.Sequence <= feed1.Sequence || len(feed2.Resources) != 2 {
 		t.Fatalf("expected seq>%d and 2 edge resources, got seq=%d res=%+v", feed1.Sequence, feed2.Sequence, feed2.Resources)
+	}
+	for _, res := range feed2.Resources {
+		if strings.Contains(res.URL, "edge-private-secret") || strings.Contains(res.URL, "ctrl-token") {
+			t.Fatalf("Feed URL leaked private token: %q", res.URL)
+		}
 	}
 
 	// 3. Simulate edgeA going down -> ProbeHealth marks unhealthy -> next Feed fails over to edgeB only

@@ -388,6 +388,7 @@ document.getElementById("btn-settings").addEventListener("click", async () => {
     document.getElementById("input-accel-enabled").checked = !!s.accelEnabled;
     document.getElementById("input-accel-url").value = s.accelUrl || "";
     document.getElementById("input-accel-token").value = s.accelToken || "";
+    document.getElementById("input-accel-feed-pubkey").value = s.accelFeedPubKey || "";
     document.getElementById("input-accel-pub-meta").checked = !!s.accelPublishMetadata;
     document.getElementById("input-accel-pub-content").checked = !!s.accelPublishContent;
     document.getElementById("input-accel-feed").checked = !!s.accelFeedEnabled;
@@ -404,6 +405,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
   const accelEnabled = document.getElementById("input-accel-enabled").checked;
   const accelUrl = document.getElementById("input-accel-url").value.trim();
   const accelToken = document.getElementById("input-accel-token").value.trim();
+  const accelFeedPubKey = document.getElementById("input-accel-feed-pubkey").value.trim();
   const accelPublishMetadata = document.getElementById("input-accel-pub-meta").checked;
   const accelPublishContent = document.getElementById("input-accel-pub-content").checked;
   const accelFeedEnabled = document.getElementById("input-accel-feed").checked;
@@ -422,6 +424,7 @@ document.getElementById("btn-save-settings").addEventListener("click", async () 
         accelEnabled,
         accelUrl,
         accelToken,
+        accelFeedPubKey,
         accelPublishMetadata,
         accelPublishContent,
         accelFeedEnabled,
