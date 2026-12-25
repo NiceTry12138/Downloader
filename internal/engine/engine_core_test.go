@@ -148,4 +148,14 @@ func TestHTTPTaskPersistAndRestore(t *testing.T) {
 	if len(snap.Files) != 1 || snap.Files[0].Playable {
 		t.Fatalf("missing file must not be reported as playable")
 	}
+
+	// 3. Completed task whose SavePath is in an old downloadDir must be preserved after changing default downloadDir
+	newDlDir := t.TempDir()
+	htMovedDir, err := RestoreHTTPTask("id-olddir", "https://example.com/movie.mp4", "movie.mp4", okPath, newDlDir, stateDir, 2048, "completed", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if htMovedDir.status != "completed" || htMovedDir.SavePath != okPath {
+		t.Fatalf("expected old SavePath %q to remain completed after downloadDir change, got status=%s path=%q", okPath, htMovedDir.status, htMovedDir.SavePath)
+	}
 }

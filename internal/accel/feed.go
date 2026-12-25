@@ -164,6 +164,20 @@ func (a *FeedAuthority) PublicKeyBase64() string {
 	return base64.StdEncoding.EncodeToString(a.pubKey)
 }
 
+// SetContentSigningKey overrides the content-URL HMAC key using SHA-256(secret)
+// so a Control Plane and multiple Edge nodes can share a single content-signing secret
+// without sharing management auth tokens.
+func (a *FeedAuthority) SetContentSigningKey(secret string) {
+	secret = strings.TrimSpace(secret)
+	if secret == "" {
+		return
+	}
+	sum := sha256.Sum256([]byte(secret))
+	a.mu.Lock()
+	a.contentKey = sum[:]
+	a.mu.Unlock()
+}
+
 func ParsePublicKeyBase64(b64 string) (ed25519.PublicKey, error) {
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(b64))
 	if err != nil || len(raw) != ed25519.PublicKeySize {
@@ -221,7 +235,10 @@ func (a *FeedAuthority) VerifyContentQuery(sha256Hex string, q url.Values, now i
 }
 
 func (a *FeedAuthority) computeContentMAC(sha256Hex string, exp int64, nonce string) string {
-	mac := hmac.New(sha256.New, a.contentKey)
+	a.mu.Lock()
+	key := a.contentKey
+	a.mu.Unlock()
+	mac := hmac.New(sha256.New, key)
 	_, _ = fmt.Fprintf(mac, "content:%s:%d:%s", sha256Hex, exp, nonce)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }

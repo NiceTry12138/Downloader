@@ -28,7 +28,8 @@ func main() {
 	stateFlag := flag.String("state", defaultStateDir, "Directory for metadata cache and task state")
 	tokenFlag := flag.String("token", "", "Optional auth token (recommended when running as public relay server)")
 	edgeTokenFlag := flag.String("edge-token", "", "Optional admin token required for registering EdgePool nodes")
-	prioritySubsFlag := flag.String("priority-subjects", "", "Optional comma-separated subject IDs authorized for priority entitlement tier")
+	contentKeyFlag := flag.String("content-key", "", "Optional shared HMAC secret for signing/verifying /api/accel/content URLs across Control Plane and Edge nodes")
+	priorityTokensFlag := flag.String("priority-tokens", "", "Optional comma-separated Bearer tokens authorized for priority entitlement tier")
 	maxUploadFlag := flag.Int("max-upload", 0, "Max BT upload rate in KB/s (0 = unlimited, e.g. 32 for 32 KB/s)")
 	flag.Parse()
 
@@ -45,8 +46,11 @@ func main() {
 	if *edgeTokenFlag != "" {
 		srv.SetEdgeAdminToken(*edgeTokenFlag)
 	}
-	if *prioritySubsFlag != "" {
-		srv.SetPrioritySubjects(strings.Split(*prioritySubsFlag, ","))
+	if *contentKeyFlag != "" {
+		srv.SetContentSigningKey(*contentKeyFlag)
+	}
+	if *priorityTokensFlag != "" {
+		srv.SetPriorityTokens(strings.Split(*priorityTokensFlag, ","))
 	}
 
 	ln, err := net.Listen("tcp", *addrFlag)

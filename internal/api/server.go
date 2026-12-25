@@ -1,7 +1,9 @@
 package api
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,15 +30,14 @@ type Server struct {
 	baseURL        string
 	authToken      string
 	edgeAdminToken string
-	prioritySubs   map[string]struct{}
+	priorityTokens []string
 	mux            *http.ServeMux
 }
 
 func NewServer(eng *engine.Engine) *Server {
 	s := &Server{
-		eng:          eng,
-		prioritySubs: make(map[string]struct{}),
-		mux:          http.NewServeMux(),
+		eng: eng,
+		mux: http.NewServeMux(),
 	}
 	s.registerRoutes()
 	return s
@@ -54,14 +55,51 @@ func (s *Server) SetEdgeAdminToken(token string) {
 	s.edgeAdminToken = strings.TrimSpace(token)
 }
 
-func (s *Server) SetPrioritySubjects(subs []string) {
-	m := make(map[string]struct{}, len(subs))
-	for _, sub := range subs {
-		if sub = strings.TrimSpace(sub); sub != "" {
-			m[sub] = struct{}{}
+// SetPriorityTokens registers dedicated Bearer tokens whose holders receive the "priority" entitlement tier.
+// Tier is strictly bound to the authenticated credential, never to client-supplied JSON subject strings.
+func (s *Server) SetPriorityTokens(tokens []string) {
+	var clean []string
+	for _, t := range tokens {
+		if t = strings.TrimSpace(t); t != "" {
+			clean = append(clean, t)
 		}
 	}
-	s.prioritySubs = m
+	s.priorityTokens = clean
+}
+
+// SetContentSigningKey configures the shared HMAC secret used to sign/verify short-lived
+// /api/accel/content/{sha256} URLs across Control Plane and Edge nodes.
+func (s *Server) SetContentSigningKey(secret string) {
+	if auth := s.eng.AccelFeedAuthority(); auth != nil {
+		auth.SetContentSigningKey(secret)
+	}
+}
+
+func (s *Server) extractBearerOrQueryToken(r *http.Request) string {
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
+	}
+	if qTok := r.URL.Query().Get("token"); qTok != "" {
+		return qTok
+	}
+	return ""
+}
+
+func (s *Server) isPriorityToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for _, pt := range s.priorityTokens {
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(pt)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func tokenSubject(prefix, tok string) string {
+	sum := sha256.Sum256([]byte(tok))
+	return prefix + ":" + hex.EncodeToString(sum[:6])
 }
 
 func (s *Server) signContentQuery(sha256Hex string) string {
@@ -85,24 +123,22 @@ func (s *Server) isSignedContentRequest(r *http.Request) bool {
 }
 
 func (s *Server) isAuthorized(r *http.Request) bool {
-	if s.authToken == "" {
+	if s.authToken == "" && len(s.priorityTokens) == 0 {
 		return true
 	}
 	// Content endpoint accepts short-lived signed content URLs without exposing global authToken.
 	if s.isSignedContentRequest(r) {
 		return true
 	}
-	// Check Bearer header first, then ?token= query param (for <video> / external players)
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		got := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-		if subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) == 1 {
-			return true
-		}
+	got := s.extractBearerOrQueryToken(r)
+	if got == "" {
+		return false
 	}
-	if qTok := r.URL.Query().Get("token"); qTok != "" {
-		if subtle.ConstantTimeCompare([]byte(qTok), []byte(s.authToken)) == 1 {
-			return true
-		}
+	if s.authToken != "" && subtle.ConstantTimeCompare([]byte(got), []byte(s.authToken)) == 1 {
+		return true
+	}
+	if s.isPriorityToken(got) {
+		return true
 	}
 	return false
 }
@@ -115,7 +151,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if s.authToken != "" && (strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/stream/")) {
+	if (s.authToken != "" || len(s.priorityTokens) > 0) && (strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/stream/")) {
 		if !s.isAuthorized(r) {
 			writeErr(w, http.StatusUnauthorized, "unauthorized: missing or invalid token")
 			return
@@ -731,11 +767,14 @@ func (s *Server) handleAccelFeed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tier, _ := s.resolveEntitlementTier(r)
-	allowPriority := tier == "priority"
 	baseURL := s.requestBaseURL(r)
 
 	buildSignedFeed := func() (*accel.ResourceFeed, error) {
+		// Re-evaluate entitlement on every generation (including each SSE watch tick)
+		// so expired priority tokens downgrade immediately.
+		tier, _ := s.resolveEntitlementTier(r)
+		allowPriority := tier == "priority"
+
 		var resources []accel.FeedResource
 		seenURL := make(map[string]struct{})
 		addRes := func(fr accel.FeedResource) {
@@ -749,11 +788,16 @@ func (s *Server) handleAccelFeed(w http.ResponseWriter, r *http.Request) {
 		infoHash := strings.TrimPrefix(strings.ToLower(taskKey), "btih:")
 		if cStore := s.eng.AccelContentStore(); cStore != nil {
 			if manifest, ok := cStore.LookupByInfoHash(infoHash, baseURL, s.signContentQuery); ok {
-				// Include healthy EdgePool nodes hosting this file (ordered by latency; never embed Edge admin tokens)
+				// Include healthy EdgePool nodes hosting this file with short-lived signed content URLs
+				// (verified by Edge nodes sharing -content-key; never embeds Edge management tokens).
 				if edgePool := s.eng.AccelEdgePool(); edgePool != nil && len(manifest.Files) == 1 {
 					sha := manifest.Files[0].SHA256
+					signedQ := s.signContentQuery(sha)
 					for idx, node := range edgePool.SelectNodesForContent(sha, allowPriority) {
 						u := node.BaseURL + "/api/accel/content/" + sha
+						if signedQ != "" {
+							u += "?" + signedQ
+						}
 						addRes(accel.FeedResource{
 							Kind:     "edge",
 							URL:      u,
@@ -832,16 +876,16 @@ func (s *Server) handleAccelEntitlementRefresh(w http.ResponseWriter, r *http.Re
 		writeErr(w, http.StatusServiceUnavailable, "feed authority unavailable")
 		return
 	}
-	var req struct {
-		Sub string `json:"sub"`
-	}
-	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&req)
-
-	sub := strings.TrimSpace(req.Sub)
-	// Server decides tier strictly based on server-side priority allowlist; clients cannot self-elevate.
+	// Derive tier and subject strictly from the authenticated caller credential;
+	// never trust client-supplied JSON sub to elevate tier.
+	callerTok := s.extractBearerOrQueryToken(r)
 	tier := "standard"
-	if _, ok := s.prioritySubs[sub]; ok {
+	sub := "standard-client"
+	if s.isPriorityToken(callerTok) {
 		tier = "priority"
+		sub = tokenSubject("pri", callerTok)
+	} else if callerTok != "" {
+		sub = tokenSubject("std", callerTok)
 	}
 	token, claims, err := auth.IssueEntitlement(sub, tier, 15*time.Minute)
 	if err != nil {

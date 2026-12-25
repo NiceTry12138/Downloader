@@ -124,7 +124,11 @@ func RestoreHTTPTask(id, rawURL, name, savePath, downloadDir, stateDir string, t
 		return nil, err
 	}
 	targetPath := strings.TrimSpace(savePath)
-	if targetPath == "" || !isPathWithinDir(absDir, targetPath) {
+	if targetPath != "" && filepath.IsAbs(targetPath) {
+		// Preserve persisted absolute savePath so changing default downloadDir
+		// does not break or lose previously completed/paused HTTP tasks on restart.
+		targetPath = filepath.Clean(targetPath)
+	} else {
 		targetPath = filepath.Join(absDir, sanitizeHTTPFilename(u, id))
 	}
 

@@ -7,7 +7,7 @@
 ## 核心架构（面向多端复用）
 
 ```text
-cmd/downloader/        Go 引擎入口（内嵌 Web UI + REST API + 本地 HTTP Range 流媒体 + 可选 -token/-edge-token/-priority-subjects/-max-upload 云端中转与控制面模式）
+cmd/downloader/        Go 引擎入口（内嵌 Web UI + REST API + 本地 HTTP Range 流媒体 + 可选 -token/-edge-token/-content-key/-priority-tokens/-max-upload 云端中转与控制面模式）
 internal/engine/       核心下载引擎（anacrolix/torrent + 非阻塞并发元数据解析 + 120 公共/纯IP Tracker 池 + Range 拖动抢占 VOD + 原子 .part 断点续传 HTTP）
 internal/accel/        自建开放控制面（OCP-01 元数据注册表 + OCP-02 内容索引与内容寻址 WebSeed + OCP-03 Ed25519 签名 Feed 与 Entitlement + OCP-04 EdgePool 边缘池）
 internal/api/          JSON API、/stream/{taskId}/{fileIdx} 边下边播服务、/api/relay/* 零缓冲反向代理、/api/accel/* 控制面路由
